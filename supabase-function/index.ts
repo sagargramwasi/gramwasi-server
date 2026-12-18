@@ -2240,9 +2240,9 @@ async function handleRequest(req, res) {
     }
     if (p === '/api/app-version' && req.method === 'GET') {
       // Force update: app is endpoint se latest/min version check karta hai.
-      return send(res, 200, { ok: true, latest: 57, min: 44,
+      return send(res, 200, { ok: true, latest: 58, min: 44,
         apkUrl: 'https://raw.githubusercontent.com/sagargramwasi/gramwasi-server/main/GramWasi.apk',
-        notes: 'Version 4.0 — Naya login: Username + Gmail + Password, code se ID banti hai.' });
+        notes: 'Version 4.1 — Update wala message ab bar-bar nahi aayega.' });
     }
     if (p === '/api/banner' && req.method === 'GET') {
       // v3.9: Admin panel se set kiya class banner. Na ho to khali — app local banner dikhata hai.
