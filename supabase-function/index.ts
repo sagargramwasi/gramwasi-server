@@ -240,7 +240,7 @@ function ensureWallpaperSeeds() {
   } catch (e) { console.warn('[wp15] seed fail:', (e && e.message) || e); }
 }
 function normalizeDb(d) {
-  const out = { users: [], posts: [], messages: [], stories: [], notifications: [], reports: [], signals: [], ytLikes: {}, seq: 1 };
+  const out = { users: [], posts: [], messages: [], stories: [], notifications: [], reports: [], signals: [], ytLikes: {}, testResults: [], testBest: {}, tgPhones: {}, otps: {}, pendingLinks: {}, phoneTokens: {}, seq: 1 };
   if (d && typeof d === 'object') {
     if (Array.isArray(d.users)) out.users = d.users;
     if (Array.isArray(d.posts)) out.posts = d.posts;
@@ -253,6 +253,14 @@ function normalizeDb(d) {
     if (d.wpSeededV15 === true) out.wpSeededV15 = true;
     if (Array.isArray(d.owners)) out.owners = d.owners;
     if (Array.isArray(d.signals)) out.signals = d.signals;
+    if (Array.isArray(d.testResults)) out.testResults = d.testResults;
+    // v3.7: OTP login (Telegram) + leaderboard ke naye fields
+    const plainObj = (x) => x && typeof x === 'object' && !Array.isArray(x);
+    if (plainObj(d.testBest)) out.testBest = d.testBest;
+    if (plainObj(d.tgPhones)) out.tgPhones = d.tgPhones;
+    if (plainObj(d.otps)) out.otps = d.otps;
+    if (plainObj(d.pendingLinks)) out.pendingLinks = d.pendingLinks;
+    if (plainObj(d.phoneTokens)) out.phoneTokens = d.phoneTokens;
     if (d.ytLikes && typeof d.ytLikes === 'object' && !Array.isArray(d.ytLikes)) {
       for (const k of Object.keys(d.ytLikes)) {
         if (Array.isArray(d.ytLikes[k])) out.ytLikes[k] = d.ytLikes[k].filter(x => typeof x === 'string').slice(-50);
@@ -304,13 +312,135 @@ function msgReactions(m) {
   if (!m.reactions || typeof m.reactions !== 'object' || Array.isArray(m.reactions)) m.reactions = {};
   return m.reactions;
 }
+// ---------- v3.7: Number + OTP login (Telegram bot se, free) ----------
+// Asli SMS OTP par paisa lagta hai, isliye OTP @gramchora_bot se jata hai.
+// Baccha ek baar bot me apna number share karke link karta hai
+// (db.tgPhones[phone] = chatId), fir har login ka OTP Telegram par aata hai.
+function normPhone(p) {
+  let d = String(p || '').replace(/\D/g, '');
+  if (d.length === 12 && d.indexOf('91') === 0) d = d.slice(2);
+  if (d.length === 11 && d.charAt(0) === '0') d = d.slice(1);
+  return /^[6-9]\d{9}$/.test(d) ? d : '';
+}
+function otpHash(phone, code) { return hash('otp:' + phone + ':' + code); }
+// OTP banao + save karo (5 min expiry). Rate limit caller check karta hai.
+function makeOtp(phone) {
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  db.otps = db.otps || {};
+  const prev = db.otps[phone] || {};
+  const now = Date.now();
+  const win = (now - (prev.winStart || 0) < 10 * 60 * 1000) ? prev : { winStart: now, count: 0 };
+  db.otps[phone] = { hash: otpHash(phone, code), exp: now + 5 * 60 * 1000, tries: 0, sentAt: now, count: (win.count || 0) + 1, winStart: win.winStart || now };
+  return code;
+}
+function otpRateOk(phone) {
+  const o = (db.otps || {})[phone];
+  if (!o) return true;
+  if (Date.now() - (o.winStart || 0) >= 10 * 60 * 1000) return true;
+  return (o.count || 0) < 3;
+}
+async function sendOtpToChat(phone, chatId) {
+  const code = makeOtp(phone);
+  await saveDb();
+  if (TG_ON) {
+    await tgCall('sendMessage', { chat_id: chatId, text: 'GramWasi OTP: ' + code + ' — 5 minute ke liye hai. Kisi ko mat batao.' });
+  }
+  return code;
+}
+function loginResponse(u) {
+  return { user: pub(u),
+    acceptedChats: Array.isArray(u.acceptedChats) ? u.acceptedChats : [],
+    blockedUsers: Array.isArray(u.blockedUsers) ? u.blockedUsers : [],
+    note: typeof u.note === 'string' ? u.note : '', noteAt: typeof u.noteAt === 'number' ? u.noteAt : 0 };
+}
+function initialAvatar(name) {
+  const ch = (String(name || 'G').trim().charAt(0) || 'G').toUpperCase();
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="150" height="150"><rect width="150" height="150" fill="#0095f6"/><text x="75" y="98" font-family="Arial" font-size="72" font-weight="bold" fill="#ffffff" text-anchor="middle">' + ch + '</text></svg>';
+  return 'data:image/svg+xml,' + encodeURIComponent(svg);
+}
+// Bot ko private chat me aane wale messages: /start, GW-XXXX link code,
+// contact share. Owner channel (TG_CHAT) wale photo import se alag hai.
+async function handleTgPrivate(m) {
+  const chatId = m.chat && m.chat.id;
+  if (!chatId || (m.from && m.from.is_bot)) return;
+  db.tgPhones = db.tgPhones || {};
+  db.pendingLinks = db.pendingLinks || {};
+  const text = String(m.text || '').trim();
+  const contactBtn = { keyboard: [[{ text: '📱 Mera number share karo', request_contact: true }]], resize_keyboard: true, one_time_keyboard: true };
+  // 1) Contact share = number link
+  if (m.contact && m.contact.phone_number) {
+    if (m.contact.user_id && m.from && m.contact.user_id !== m.from.id) {
+      await tgCall('sendMessage', { chat_id: chatId, text: 'Apna khud ka number share karo — neeche wale button se.' });
+      return;
+    }
+    const phone = normPhone(m.contact.phone_number);
+    if (!phone) { await tgCall('sendMessage', { chat_id: chatId, text: 'Number samajh nahi aaya. 10 digit wala Indian number share karo.' }); return; }
+    db.tgPhones[phone] = chatId;
+    let pl = null;
+    for (const code of Object.keys(db.pendingLinks)) {
+      const x = db.pendingLinks[code];
+      if (x && (String(x.chatId) === String(chatId) || x.phone === phone)) { pl = x; break; }
+    }
+    await tgCall('sendMessage', { chat_id: chatId, text: '✅ Number link ho gaya! Ab GramWasi app me OTP mangao.', reply_markup: { remove_keyboard: true } });
+    if (pl) { pl.phone = phone; pl.chatId = chatId; pl.otpSent = true; await sendOtpToChat(phone, chatId); }
+    else await saveDb();
+    return;
+  }
+  // 2) GW-XXXX link code
+  const codeMatch = text.toUpperCase().match(/GW-\d{4}/);
+  if (codeMatch) {
+    const pl = db.pendingLinks[codeMatch[0]];
+    if (!pl) {
+      await tgCall('sendMessage', { chat_id: chatId, text: 'Ye code sahi nahi hai. App me dikha code bhejo (GW-XXXX).' });
+      return;
+    }
+    pl.chatId = chatId;
+    await saveDb();
+    await tgCall('sendMessage', { chat_id: chatId, text: 'Namaste! GramWasi OTP ke liye apna number share karo — neeche button dabao.', reply_markup: contactBtn });
+    return;
+  }
+  // 3) /start
+  if (text.indexOf('/start') === 0) {
+    const linked = Object.keys(db.tgPhones).some(ph => String(db.tgPhones[ph]) === String(chatId));
+    if (linked) await tgCall('sendMessage', { chat_id: chatId, text: '✅ Tumhara number link hai. GramWasi app me number dalke OTP mangao, OTP yahi aayega.' });
+    else await tgCall('sendMessage', { chat_id: chatId, text: 'Namaste! GramWasi OTP ke liye apna number share karo — neeche button dabao. Fir app me OTP mangana, OTP yahi aayega.', reply_markup: contactBtn });
+    return;
+  }
+}
+// ---------- v3.7: Leaderboard (1000 baccho ke beech rank) ----------
+function leaderboardFor(test, limit) {
+  const best = (db.testBest && db.testBest[test]) || {};
+  const rows = Object.keys(best).map(un => {
+    const b = best[un] || {};
+    const u = byName(un);
+    return { username: un, name: (u && u.name) || un, score: b.score || 0, total: b.total || 0, pct: b.pct || 0, at: b.at || 0 };
+  });
+  rows.sort((a, b) => (b.pct - a.pct) || (b.score - a.score) || (a.at - b.at));
+  const top = rows.slice(0, limit || 10).map((r, i) => {
+    let rank = i + 1;
+    if (i > 0 && rows[i - 1].pct === r.pct && rows[i - 1].score === r.score) rank = rows[i - 1]._rank || i;
+    r._rank = rank;
+    return { username: r.username, name: r.name, score: r.score, total: r.total, pct: r.pct, rank };
+  });
+  return { top, totalStudents: rows.length, rows };
+}
+function rankOfStudent(test, username) {
+  const lb = leaderboardFor(test, 100000);
+  const me = lb.rows.find(r => r.username === username);
+  if (!me) return { rank: 0, totalStudents: lb.totalStudents, top3: lb.top.slice(0, 3) };
+  const better = lb.rows.filter(r => r.pct > me.pct || (r.pct === me.pct && r.score > me.score)).length;
+  return { rank: better + 1, totalStudents: lb.totalStudents, top3: lb.top.slice(0, 3) };
+}
+
 // Telegram group (Rovenox) me Sagar jo photo dalta hai, wo GramWasi feed me
 // apne aap aa jaye — getUpdates se (bot ke apne messages skip). 20s throttle.
+// v3.7: private chat messages OTP link ke liye bhi yahi se handle hote hain;
+// OTP endpoints force=true se 3s throttle par turant poll kar lete hain.
 let tgBotId = null;
-async function maybeImportTgPhotos() {
+async function maybeImportTgPhotos(force) {
   if (!TG_ON) return;
   const now = Date.now();
-  if (now - (db.tgLastCheck || 0) < 20000) return;
+  if (now - (db.tgLastCheck || 0) < (force ? 3000 : 20000)) return;
   db.tgLastCheck = now;
   try {
     if (tgBotId === null) { const me = await tgCall('getMe', {}); tgBotId = me && me.result ? me.result.id : 0; }
@@ -320,7 +450,12 @@ async function maybeImportTgPhotos() {
     for (const u of list) {
       db.tgOffset = Math.max(db.tgOffset || 0, (u.update_id || 0) + 1);
       const m = u.message;
-      if (!m || String(m.chat && m.chat.id) !== String(TG_CHAT)) continue;
+      if (!m) continue;
+      if (String(m.chat && m.chat.id) !== String(TG_CHAT)) {
+        // Private chat = OTP link flow (channel photo flow se alag)
+        if (m.chat && m.chat.type === 'private') { try { await handleTgPrivate(m); } catch (e) {} changed = true; }
+        continue;
+      }
       if (!m.photo || !m.photo.length) continue;
       if (m.from && m.from.is_bot) continue;
       if (db.posts.some(p => p.tgMsgId === m.message_id)) continue;
@@ -584,6 +719,7 @@ function pub(u) {
     verified: u.verified, blocked: u.blocked,
     lastSeen: typeof u.lastSeen === 'number' ? u.lastSeen : 0,
     crownUntil: typeof u.crownUntil === 'number' ? u.crownUntil : 0,
+    testTickUntil: typeof u.testTickUntil === 'number' ? u.testTickUntil : 0,
     note: (u.note && (Date.now() - (u.noteAt || 0)) < 24 * 3600 * 1000) ? u.note : '',
     noteAt: typeof u.noteAt === 'number' ? u.noteAt : 0,
     ownerPower: isOwnerUser(u),
@@ -628,13 +764,21 @@ function cascadeUsernameRename(oldUn, newUn) {
   swap(db.owners);
   (db.signals || []).forEach(sg => { if (sg.from === oldUn) sg.from = newUn; if (sg.to === oldUn) sg.to = newUn; });
   if (db.pending && db.pending[oldUn]) { db.pending[newUn] = db.pending[oldUn]; db.pending[newUn].username = newUn; delete db.pending[oldUn]; }
+  // v3.7: leaderboard best + purane results bhi naye username par jayein
+  if (db.testBest) Object.keys(db.testBest).forEach(t => {
+    const m = db.testBest[t];
+    if (m && m[oldUn]) { m[newUn] = m[oldUn]; delete m[oldUn]; }
+  });
+  (db.testResults || []).forEach(r => { if (r && r.username === oldUn) r.username = newUn; });
 }
 // Admin ke liye rich user record. passwordHash KABHI nahi jata, aur E2EE
 // publicKey ki value bhi nahi — sirf hasKey boolean (key set hai ya nahi).
 function adminUser(u) {
   return { username: u.username, name: u.name, bio: u.bio || '', avatar: u.avatar,
+    phone: u.phone || '',
     email: u.email || '', emailVerified: !!u.emailVerified,
     verified: !!u.verified, blocked: !!u.blocked, ownerPower: isOwnerUser(u),
+    testTickUntil: typeof u.testTickUntil === 'number' ? u.testTickUntil : 0,
     followers: (u.followers || []).length, following: (u.following || []).length,
     followerList: u.followers || [], followingList: u.following || [],
     postCount: db.posts.filter(x => x.username === u.username).length,
@@ -972,6 +1116,105 @@ async function handleRequest(req, res) {
         acceptedChats: Array.isArray(u.acceptedChats) ? u.acceptedChats : [],
         blockedUsers: Array.isArray(u.blockedUsers) ? u.blockedUsers : [],
         note: typeof u.note === 'string' ? u.note : '', noteAt: typeof u.noteAt === 'number' ? u.noteAt : 0 });
+    }
+    // ===== v3.7: Number + OTP login (Telegram bot) =====
+    if (p === '/api/otp/send' && req.method === 'POST') {
+      const phone = normPhone(body.phone);
+      if (!phone) return send(res, 400, { error: 'sahi 10 digit wala mobile number dalo' });
+      await maybeImportTgPhotos(true); // link abhi-abhi hua ho to turant pakdo
+      db.tgPhones = db.tgPhones || {};
+      const chatId = db.tgPhones[phone];
+      if (chatId) {
+        if (!otpRateOk(phone)) return send(res, 429, { error: 'bahut baar OTP manga liya — 10 minute baad try karo' });
+        const code = await sendOtpToChat(phone, chatId);
+        const out = { ok: true, linked: true };
+        if (!TG_ON) out.devCode = code; // sirf local/demo mode (bot na ho tab)
+        return send(res, 200, out);
+      }
+      // Number link nahi hai — link code do, baccha bot me code + number share karega
+      db.pendingLinks = db.pendingLinks || {};
+      let linkCode = '';
+      do { linkCode = 'GW-' + String(Math.floor(1000 + Math.random() * 9000)); } while (db.pendingLinks[linkCode]);
+      db.pendingLinks[linkCode] = { phone, at: Date.now(), chatId: 0, otpSent: false };
+      // Purane pending links saaf karo (1 ghante se purane)
+      const cutL = Date.now() - 60 * 60 * 1000;
+      Object.keys(db.pendingLinks).forEach(k => { if ((db.pendingLinks[k].at || 0) < cutL) delete db.pendingLinks[k]; });
+      await saveDb();
+      return send(res, 200, { ok: false, needLink: true, linkCode });
+    }
+    if (p === '/api/otp/status' && req.method === 'GET') {
+      const phone = normPhone(url.searchParams.get('phone') || '');
+      const linkCode = String(url.searchParams.get('linkCode') || '').toUpperCase().trim();
+      await maybeImportTgPhotos(true);
+      const linked = !!(phone && db.tgPhones && db.tgPhones[phone]);
+      const pl = linkCode && db.pendingLinks ? db.pendingLinks[linkCode] : null;
+      return send(res, 200, { ok: true, linked, otpSent: !!(pl && pl.otpSent) });
+    }
+    if (p === '/api/otp/verify' && req.method === 'POST') {
+      const phone = normPhone(body.phone);
+      const code = String(body.otp || '').trim();
+      if (!phone || !/^\d{6}$/.test(code)) return send(res, 400, { error: '6-digit OTP dalo' });
+      const o = (db.otps || {})[phone];
+      if (!o || !o.hash) return send(res, 400, { error: 'OTP nahi mila — pehle OTP mangao' });
+      // OTP khatam hone par record delete nahi karte — rate-limit count
+      // (10 min me max 3) bana rehna chahiye, warna spam rok nahi lagegi.
+      const killOtp = () => { db.otps[phone] = { hash: '', exp: 0, tries: 0, sentAt: o.sentAt || 0, count: o.count || 0, winStart: o.winStart || 0 }; };
+      if (Date.now() > (o.exp || 0)) { killOtp(); await saveDb(); return send(res, 400, { error: 'OTP expire ho gaya — naya mangao' }); }
+      if ((o.tries || 0) >= 3) { killOtp(); await saveDb(); return send(res, 400, { error: 'OTP band ho gaya — naya mangao' }); }
+      if (otpHash(phone, code) !== o.hash) {
+        o.tries = (o.tries || 0) + 1;
+        const left = 3 - o.tries;
+        if (left <= 0) { killOtp(); await saveDb(); return send(res, 400, { error: 'OTP band ho gaya — naya mangao' }); }
+        await saveDb();
+        return send(res, 400, { error: 'galat OTP — ' + left + ' mauka bacha hai' });
+      }
+      killOtp();
+      const existing = db.users.find(x => x.phone === phone);
+      if (existing) {
+        if (existing.blocked) { await saveDb(); return send(res, 403, { error: 'account blocked hai' }); }
+        existing.lastLoginAt = Date.now(); await saveDb();
+        return send(res, 200, loginResponse(existing));
+      }
+      // Naya number — naam select karke profile banega
+      db.phoneTokens = db.phoneTokens || {};
+      const token = crypto.randomBytes(16).toString('hex');
+      db.phoneTokens[token] = { phone, exp: Date.now() + 10 * 60 * 1000 };
+      await saveDb();
+      return send(res, 200, { ok: true, newUser: true, phoneToken: token });
+    }
+    if (p === '/api/otp/profile' && req.method === 'POST') {
+      const token = String(body.phoneToken || '');
+      const rec = (db.phoneTokens || {})[token];
+      if (!rec || Date.now() > (rec.exp || 0)) return send(res, 400, { error: 'session expire ho gaya — dobara OTP se login karo' });
+      const name = String(body.name || '').trim().replace(/\s+/g, ' ').slice(0, 30);
+      if (name.length < 2) return send(res, 400, { error: 'apna naam likho (kam se kam 2 akshar)' });
+      if (db.users.some(x => x.phone === rec.phone)) return send(res, 409, { error: 'is number se pehle hi profile hai — OTP se login karo' });
+      // Username: naam ka slug + 4 digit, unique
+      let slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 16);
+      if (slug.length < 2) slug = 'student';
+      let username = '';
+      for (let i = 0; i < 40 && !username; i++) {
+        const cand = slug + String(Math.floor(1000 + Math.random() * 9000));
+        if (!byName(cand)) username = cand;
+      }
+      if (!username) return send(res, 500, { error: 'username nahi ban paya — dobara try karo' });
+      const u = { id: db.seq++, username, name, bio: '', email: '', emailVerified: false,
+        phone: rec.phone, avatar: initialAvatar(name),
+        passwordHash: hash('otp-' + crypto.randomBytes(8).toString('hex')),
+        verified: false, blocked: false,
+        followers: [], following: [], acceptedChats: [], blockedUsers: [], chatCleared: {}, lastSeen: 0, note: '', noteAt: 0, createdAt: Date.now(), lastLoginAt: Date.now() };
+      db.users.push(u);
+      delete db.phoneTokens[token];
+      await saveDb();
+      const out = loginResponse(u); out.created = true;
+      return send(res, 201, out);
+    }
+    if (p === '/api/leaderboard' && req.method === 'GET') {
+      const test = String(url.searchParams.get('test') || '').slice(0, 60);
+      const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit') || 10) || 10));
+      if (!test) return send(res, 400, { error: 'test chahiye' });
+      const lb = leaderboardFor(test, limit);
+      return send(res, 200, { ok: true, test, top: lb.top, totalStudents: lb.totalStudents });
     }
     if (p === '/api/users' && req.method === 'GET') {
       return send(res, 200, { users: db.users.filter(u => !u.blocked).map(pub) });
@@ -1539,9 +1782,9 @@ async function handleRequest(req, res) {
     }
     if (p === '/api/app-version' && req.method === 'GET') {
       // Force update: app is endpoint se latest/min version check karta hai.
-      return send(res, 200, { ok: true, latest: 52, min: 44,
+      return send(res, 200, { ok: true, latest: 54, min: 44,
         apkUrl: 'https://raw.githubusercontent.com/sagargramwasi/gramwasi-server/main/GramWasi.apk',
-        notes: 'Version 3.5 — Test result: sahi/galat count, Rank (1st/2nd/3rd) + Top 3 result, galat par sahi jawab par blue tick' });
+        notes: 'Version 3.7 — Number + OTP login, naam select karke profile, 1000 baccho ke liye leaderboard rank.' });
     }
     if (p === '/api/account/delete' && req.method === 'POST') {
       // Play Store policy: user apna account + data khud delete kar sake.
@@ -1643,6 +1886,30 @@ async function handleRequest(req, res) {
         (other ? ((x.from === me && x.to === other) || (x.from === other && x.to === me)) : x.to === me));
       return send(res, 200, { ok: true, signals: list });
     }
+    // Test result: rank SAB baccho ke best scores se gina jata hai
+    // (leaderboard). Rank 1 par 3 din ka Blue Tick (testTickUntil).
+    if (p === '/api/test-result' && req.method === 'POST') {
+      const u = byName(body.username);
+      if (!u) return send(res, 404, { error: 'user nahi mila' });
+      const num = (v, max) => { const n = Number(v); return Number.isFinite(n) ? Math.max(0, Math.min(max, Math.round(n))) : 0; };
+      const total = num(body.total, 10000);
+      const score = num(body.score, total || 10000);
+      const pct = total ? Math.round(score * 100 / total) : num(body.pct, 100);
+      const test = String(body.test || '').slice(0, 60) || 'Test';
+      if (!db.testBest || typeof db.testBest !== 'object') db.testBest = {};
+      if (!db.testBest[test]) db.testBest[test] = {};
+      const prevBest = db.testBest[test][u.username];
+      if (!prevBest || pct > prevBest.pct || (pct === prevBest.pct && score > prevBest.score)) {
+        db.testBest[test][u.username] = { score, total, pct, at: Date.now() };
+      }
+      const rk = rankOfStudent(test, u.username);
+      if (!Array.isArray(db.testResults)) db.testResults = [];
+      db.testResults.push({ username: u.username, test, score, total, pct, rank: rk.rank, at: Date.now() });
+      if (db.testResults.length > 3000) db.testResults = db.testResults.slice(-3000);
+      if (rk.rank === 1) u.testTickUntil = Date.now() + 3 * 86400000;
+      await saveDb();
+      return send(res, 200, { ok: true, rank: rk.rank, totalStudents: rk.totalStudents, top3: rk.top3, blueTickUntil: u.testTickUntil || 0 });
+    }
     // Admin endpoints
     if (p.startsWith('/api/admin/')) {
       if (!isAdmin) return send(res, 401, { error: 'admin key chahiye' });
@@ -1719,6 +1986,21 @@ async function handleRequest(req, res) {
         if (!u) return send(res, 404, { error: 'user nahi mila' });
         u.blocked = !!body.blocked; await saveDb();
         return send(res, 200, { user: pub(u) });
+      }
+      if (p === '/api/admin/test-results' && req.method === 'GET') {
+        return send(res, 200, { ok: true,
+          results: (db.testResults || []).slice().reverse().slice(0, 500),
+          tests: Object.keys(db.testBest || {}),
+          ticks: db.users.map(u => ({ username: u.username, name: u.name || u.username, phone: u.phone || '', testTickUntil: typeof u.testTickUntil === 'number' ? u.testTickUntil : 0 })) });
+      }
+      if (p === '/api/admin/test-tick' && req.method === 'POST') {
+        const u = byName(body.username);
+        if (!u) return send(res, 404, { error: 'user nahi mila' });
+        const days = Number(body.days);
+        if (Number.isFinite(days) && days > 0) u.testTickUntil = Date.now() + Math.round(days) * 86400000;
+        else u.testTickUntil = 0;
+        await saveDb();
+        return send(res, 200, { ok: true, blueTickUntil: u.testTickUntil || 0 });
       }
     }
     send(res, 404, { error: 'route nahi mila' });
