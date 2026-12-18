@@ -830,6 +830,15 @@ async function saveDb() {
   finally { pendingSaves--; }
 }
 function hash(p) { return crypto.createHash('sha256').update('gw:' + p).digest('hex'); }
+// v4.0: user password sha256 + per-user salt (plain kabhi nahi). Purane
+// accounts (bina salt wale) legacy hash se check hote hain.
+function userHashPw(pw, salt) { return crypto.createHash('sha256').update(salt + ':' + pw).digest('hex'); }
+function setUserPassword(u, pw) { u.passwordSalt = crypto.randomBytes(12).toString('hex'); u.passwordHash = userHashPw(String(pw || ''), u.passwordSalt); }
+function checkUserPassword(u, pw) {
+  if (!u) return false;
+  if (u.passwordSalt) return userHashPw(String(pw || ''), u.passwordSalt) === u.passwordHash;
+  return u.passwordHash === hash(pw || '');
+}
 // ===== Admin Panel login (ID + password) =====
 function adminHashPw(pw, salt) { return crypto.createHash('sha256').update(salt + ':' + pw).digest('hex'); }
 function adminTokenValid(tok) {
@@ -1280,100 +1289,159 @@ async function handleRequest(req, res) {
   const isAdmin = req.headers['x-admin-key'] === ADMIN_KEY || adminTokenValid(req.headers['x-admin-token']);
 
   try {
+    // ===== v4.0: ID banao (username + Gmail + password -> 4 ank code) =====
+    if (p === '/api/auth/check' && req.method === 'GET') {
+      const un = String(url.searchParams.get('username') || '').toLowerCase().trim();
+      const em = String(url.searchParams.get('email') || '').toLowerCase().trim();
+      db.pending = db.pending || {};
+      const usernameFree = un ? (!byName(un) && !(db.pending[un] && db.pending[un].email !== em)) : null;
+      const emailFree = em ? !db.users.some(x => x.email === em) : null;
+      return send(res, 200, { ok: true, usernameFree, emailFree });
+    }
     if (p === '/api/signup' && req.method === 'POST') {
-      // PENDING signup: account abhi NAHI banta. Sirf ek pending entry banti hai
-      // aur code Gmail par jata hai. Sahi code dalne par hi account create hoga.
+      // PENDING signup: account abhi NAHI banta. Username+Gmail+password milte
+      // hain, Gmail par 4 ank ka code jata hai (5 min valid, 3 galat par band).
+      // Sahi code dalne par hi ID banti hai.
       const username = String(body.username || '').toLowerCase().trim();
       const email = String(body.email || '').toLowerCase().trim();
-      if (!username || !body.password) return send(res, 400, { error: 'username aur password chahiye' });
-      if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return send(res, 400, { error: 'sahi Gmail/email dalo' });
-      if (byName(username)) return send(res, 409, { error: 'username pehle se liya gaya hai, dusra chuno' });
-      // Pending signup bhi username ko hold karta hai: kisi AUR email wale ka
-      // pending hai to ye username nahi mil sakta. Wahi email ho to allow —
-      // pending overwrite hokar naya code jayega (resend jaisa).
+      if (!/^[a-z0-9_.]{3,20}$/.test(username)) return send(res, 400, { error: 'Username 3-20 akshar ka rakho (a-z, 0-9, _ .)' });
+      if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return send(res, 400, { error: 'Sahi Gmail dalo.' });
+      if (!body.password || String(body.password).length < 6) return send(res, 400, { error: 'Password kam se kam 6 akshar ka rakho.' });
+      if (byName(username)) return send(res, 409, { error: 'Ye username pehle se hai, dusra chuno.' });
       db.pending = db.pending || {};
       const heldPend = db.pending[username];
-      if (heldPend && heldPend.email !== email) return send(res, 409, { error: 'username pehle se liya gaya hai, dusra chuno' });
-      if (db.users.some(x => x.email === email)) return send(res, 409, { error: 'is email se pehle hi account hai' });
-      const code = String(Math.floor(1000 + Math.random() * 9000));
-      db.pending = db.pending || {};
+      if (heldPend && heldPend.email !== email) return send(res, 409, { error: 'Ye username pehle se hai, dusra chuno.' });
+      if (db.users.some(x => x.email === email)) return send(res, 409, { error: 'Ye Gmail pehle se hai, login karo.' });
+      if (!MAIL_CONFIGURED) return send(res, 503, { error: 'Abhi code nahi bhej pa rahe, thodi der baad try karo.' });
+      if (!emailOtpRateOk(email)) return send(res, 429, { error: 'Bahut baar code manga liya — thoda ruk kar try karo.' });
+      const salt = crypto.randomBytes(12).toString('hex');
       db.pending[username] = { username, name: body.name || username, email,
-        passwordHash: hash(body.password), code, codeAt: Date.now() };
+        passwordSalt: salt, passwordHash: userHashPw(String(body.password), salt), codeAt: Date.now() };
+      const code = makeEmailOtp(email);
       await saveDb();
-      const sent = await sendMail(email, 'GramWasi verification code',
-        'Namaste!\n\nTumhara GramWasi verification code hai: ' + code + '\n\nYe code 15 minute tak valid hai. Sahi code dalne par hi tumhara account banega.\n\n— GramWasi team');
-      if (!MAIL_CONFIGURED) console.log('[DEMO MAIL] ' + email + ' ka verification code: ' + code);
-      const out = { needVerify: true, pending: true, mailSent: sent };
-      if (!MAIL_CONFIGURED) out.devCode = code; // demo mode only; mail service judne par code sirf Gmail par jayega
-      return send(res, 201, out);
+      const sent = await sendOtpEmail(email, code);
+      if (!sent) return send(res, 502, { error: 'Abhi code nahi bhej pa rahe, thodi der baad try karo.' });
+      return send(res, 201, { needVerify: true, pending: true, mailSent: true });
     }
     if (p === '/api/resend-code' && req.method === 'POST') {
       const username = String(body.username || '').toLowerCase().trim();
       db.pending = db.pending || {};
       const pend = db.pending[username];
-      if (!pend) return send(res, 404, { error: 'pending signup nahi mila, pehle signup karo' });
-      pend.code = String(Math.floor(1000 + Math.random() * 9000));
-      pend.codeAt = Date.now(); await saveDb();
-      const sent = await sendMail(pend.email, 'GramWasi verification code',
-        'Tumhara naya GramWasi verification code hai: ' + pend.code + '\nYe code 15 minute tak valid hai.');
-      const out = { needVerify: true, mailSent: sent };
-      if (!MAIL_CONFIGURED) out.devCode = pend.code;
-      return send(res, 200, out);
+      if (!pend) return send(res, 404, { error: 'Pending signup nahi mila, pehle ID banao.' });
+      if (!MAIL_CONFIGURED) return send(res, 503, { error: 'Abhi code nahi bhej pa rahe, thodi der baad try karo.' });
+      if (!emailOtpRateOk(pend.email)) return send(res, 429, { error: 'Bahut baar code manga liya — thoda ruk kar try karo.' });
+      pend.codeAt = Date.now();
+      const code = makeEmailOtp(pend.email);
+      await saveDb();
+      const sent = await sendOtpEmail(pend.email, code);
+      if (!sent) return send(res, 502, { error: 'Abhi code nahi bhej pa rahe, thodi der baad try karo.' });
+      return send(res, 200, { needVerify: true, mailSent: true });
     }
     if (p === '/api/verify-email' && req.method === 'POST') {
-      // Sahi code = tab account BANTA hai. Galat code par kuch nahi banta.
-      // Username pehle se kisi verified user ka hai to bina saboot ke success
-      // NAHI milta — sirf wahi banda dobara verify ho sakta hai jiska pending
-      // email usi account ke email se match kare AUR code sahi ho.
+      // Sahi code = tab ID BANTI hai. Galat code par kuch nahi banta.
       const username = String(body.username || '').toLowerCase().trim();
       db.pending = db.pending || {};
       const pend = db.pending[username];
       const existing = byName(username);
       if (existing && existing.emailVerified) {
-        if (pend && String(body.code || '') === pend.code && pend.email === existing.email) {
-          delete db.pending[username]; await saveDb();
-          return send(res, 200, { user: pub(existing), already: true });
-        }
-        // Dusre email wala pending is username par kabza nahi rakh sakta — hata do.
-        if (pend && pend.email !== existing.email) { delete db.pending[username]; await saveDb(); }
-        return send(res, 409, { error: 'ye username pehle se liya gaya hai — login karo ya dusra username chuno' });
+        return send(res, 409, { error: 'Ye username pehle se hai, dusra chuno.' });
       }
-      if (!pend) return send(res, 404, { error: 'pehle signup karke code lo' });
-      if (String(body.code || '') !== pend.code) return send(res, 400, { error: 'galat code — account nahi bana' });
-      if (Date.now() - (pend.codeAt || 0) > 15 * 60 * 1000) { delete db.pending[username]; await saveDb(); return send(res, 400, { error: 'code expire ho gaya, dobara signup karo' }); }
-      // Aakhri safety check, account bante hi pehle: is username ka user pehle
-      // se maujood hai to DOOSRA account kabhi nahi banna chahiye.
-      if (byName(username)) return send(res, 409, { error: 'ye username pehle se liya gaya hai — login karo ya dusra username chuno' });
+      if (!pend) return send(res, 404, { error: 'Pehle ID banao karke code lo.' });
+      db.otpsEmail = db.otpsEmail || {};
+      const vr = verifyOtpRec(db.otpsEmail, pend.email, String(body.code || '').trim(), emailOtpHash);
+      if (!vr.ok) { await saveDb(); return send(res, 400, { error: vr.error }); }
+      if (byName(username)) return send(res, 409, { error: 'Ye username pehle se hai, dusra chuno.' });
+      if (db.users.some(x => x.email === pend.email)) return send(res, 409, { error: 'Ye Gmail pehle se hai, login karo.' });
       const u = { id: db.seq++, username, name: pend.name, bio: '', email: pend.email,
         emailVerified: true,
-        avatar: 'https://picsum.photos/seed/' + username + '/150/150',
-        passwordHash: pend.passwordHash, verified: false, blocked: false,
-        followers: [], following: [], acceptedChats: [], blockedUsers: [], chatCleared: {}, lastSeen: 0, note: '', noteAt: 0, createdAt: Date.now(), avatarVer: Date.now() };
+        avatar: initialAvatar(pend.name),
+        passwordSalt: pend.passwordSalt, passwordHash: pend.passwordHash, verified: false, blocked: false,
+        followers: [], following: [], acceptedChats: [], blockedUsers: [], chatCleared: {}, lastSeen: 0, note: '', noteAt: 0, createdAt: Date.now(), avatarVer: Date.now(), lastLoginAt: Date.now() };
       db.users.push(u);
       delete db.pending[username];
       await saveDb();
-      return send(res, 201, { user: pub(u), created: true });
+      const out = loginResponse(u); out.created = true;
+      return send(res, 201, out);
     }
     if (p === '/api/login' && req.method === 'POST') {
-      const u = byName(body.username);
+      // v4.0: Gmail ya username — dono chalega. 5 galat password par 10 min lock.
+      const idRaw = String(body.id || body.username || '').trim();
+      const idLow = idRaw.toLowerCase();
+      const u = idLow.indexOf('@') > -1 ? db.users.find(x => x.email === idLow) : byName(idLow);
       if (!u) {
         db.pending = db.pending || {};
-        if (db.pending[String(body.username || '').toLowerCase().trim()]) {
-          return send(res, 403, { error: 'pehle Gmail wala code dalke account banao', needVerify: true, username: String(body.username || '').toLowerCase().trim() });
+        if (db.pending[idLow]) {
+          return send(res, 403, { error: 'Pehle Gmail wala code dalke ID banao.', needVerify: true, username: idLow });
         }
-        return send(res, 401, { error: 'galat username/password' });
+        return send(res, 401, { error: 'Ye ID nahi mili — Gmail ya username check karo.' });
       }
-      if (u.passwordHash !== hash(body.password || '')) return send(res, 401, { error: 'galat username/password' });
-      if (u.blocked) return send(res, 403, { error: 'account blocked hai' });
-      if (u.email && !u.emailVerified) return send(res, 403, { error: 'pehle email verify karo', needVerify: true, username: u.username });
+      if ((u.lockUntil || 0) > Date.now()) return send(res, 429, { error: 'Bahut baar galat password dala — 10 minute baad try karo.' });
+      if (!checkUserPassword(u, body.password || '')) {
+        u.loginFails = (u.loginFails || 0) + 1;
+        if (u.loginFails >= 5) { u.lockUntil = Date.now() + 10 * 60 * 1000; u.loginFails = 0; await saveDb(); return send(res, 429, { error: 'Bahut baar galat password dala — 10 minute baad try karo.' }); }
+        await saveDb();
+        return send(res, 401, { error: 'Galat password hai — phir try karo.' });
+      }
+      if (u.blocked) return send(res, 403, { error: 'Account blocked hai.' });
+      if (u.email && !u.emailVerified) return send(res, 403, { error: 'Pehle email verify karo.', needVerify: true, username: u.username });
+      u.loginFails = 0; u.lockUntil = 0;
       u.lastLoginAt = Date.now(); await saveDb();
-      // Message-request system ke liye: kaunsi chats accept ho chuki hain aur
-      // kaun blocked hai — app ko login par hi mil jata hai (purane records par
-      // ye fields na ho to khali array).
-      return send(res, 200, { user: pub(u),
-        acceptedChats: Array.isArray(u.acceptedChats) ? u.acceptedChats : [],
-        blockedUsers: Array.isArray(u.blockedUsers) ? u.blockedUsers : [],
-        note: typeof u.note === 'string' ? u.note : '', noteAt: typeof u.noteAt === 'number' ? u.noteAt : 0 });
+      return send(res, 200, loginResponse(u));
+    }
+    // v4.0: Password bhool gaye — Gmail par code, fir naya password
+    if (p === '/api/auth/forgot/send' && req.method === 'POST') {
+      const email = String(body.email || '').toLowerCase().trim();
+      const u = db.users.find(x => x.email === email);
+      if (!u) return send(res, 404, { error: 'Ye Gmail registered nahi hai.' });
+      if (!MAIL_CONFIGURED) return send(res, 503, { error: 'Abhi code nahi bhej pa rahe, thodi der baad try karo.' });
+      if (!emailOtpRateOk(email)) return send(res, 429, { error: 'Bahut baar code manga liya — thoda ruk kar try karo.' });
+      const code = makeEmailOtp(email);
+      await saveDb();
+      const sent = await sendOtpEmail(email, code);
+      if (!sent) return send(res, 502, { error: 'Abhi code nahi bhej pa rahe, thodi der baad try karo.' });
+      return send(res, 200, { ok: true });
+    }
+    if (p === '/api/auth/forgot/reset' && req.method === 'POST') {
+      const email = String(body.email || '').toLowerCase().trim();
+      const code = String(body.code || '').trim();
+      if (!body.password || String(body.password).length < 6) return send(res, 400, { error: 'Password kam se kam 6 akshar ka rakho.' });
+      const u = db.users.find(x => x.email === email);
+      if (!u) return send(res, 404, { error: 'Ye Gmail registered nahi hai.' });
+      db.otpsEmail = db.otpsEmail || {};
+      const vr = verifyOtpRec(db.otpsEmail, email, code, emailOtpHash);
+      if (!vr.ok) { await saveDb(); return send(res, 400, { error: vr.error }); }
+      setUserPassword(u, String(body.password));
+      u.loginFails = 0; u.lockUntil = 0; u.emailVerified = true;
+      await saveDb();
+      return send(res, 200, { ok: true });
+    }
+    // v4.0: Purane account me Gmail jodo (optional)
+    if (p === '/api/auth/link-email/send' && req.method === 'POST') {
+      const u = byName(body.username);
+      if (!u) return send(res, 404, { error: 'Pehle login karo.' });
+      const email = String(body.email || '').toLowerCase().trim();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return send(res, 400, { error: 'Sahi Gmail dalo.' });
+      if (db.users.some(x => x.email === email && x.username !== u.username)) return send(res, 409, { error: 'Ye Gmail pehle se hai.' });
+      if (!MAIL_CONFIGURED) return send(res, 503, { error: 'Abhi code nahi bhej pa rahe, thodi der baad try karo.' });
+      if (!emailOtpRateOk(email)) return send(res, 429, { error: 'Bahut baar code manga liya — thoda ruk kar try karo.' });
+      const code = makeEmailOtp(email);
+      await saveDb();
+      const sent = await sendOtpEmail(email, code);
+      if (!sent) return send(res, 502, { error: 'Abhi code nahi bhej pa rahe, thodi der baad try karo.' });
+      return send(res, 200, { ok: true });
+    }
+    if (p === '/api/auth/link-email/verify' && req.method === 'POST') {
+      const u = byName(body.username);
+      if (!u) return send(res, 404, { error: 'Pehle login karo.' });
+      const email = String(body.email || '').toLowerCase().trim();
+      const code = String(body.code || '').trim();
+      if (db.users.some(x => x.email === email && x.username !== u.username)) return send(res, 409, { error: 'Ye Gmail pehle se hai.' });
+      db.otpsEmail = db.otpsEmail || {};
+      const vr = verifyOtpRec(db.otpsEmail, email, code, emailOtpHash);
+      if (!vr.ok) { await saveDb(); return send(res, 400, { error: vr.error }); }
+      u.email = email; u.emailVerified = true;
+      await saveDb();
+      return send(res, 200, { ok: true, user: pub(u) });
     }
     // ===== v3.7/v3.8: Number + OTP login (SMS-ready, Telegram dusra) =====
     if (p === '/api/otp/send' && req.method === 'POST') {
@@ -2172,9 +2240,9 @@ async function handleRequest(req, res) {
     }
     if (p === '/api/app-version' && req.method === 'GET') {
       // Force update: app is endpoint se latest/min version check karta hai.
-      return send(res, 200, { ok: true, latest: 56, min: 44,
+      return send(res, 200, { ok: true, latest: 57, min: 44,
         apkUrl: 'https://raw.githubusercontent.com/sagargramwasi/gramwasi-server/main/GramWasi.apk',
-        notes: 'Version 3.9 — Instagram DM button, Permanent Blue Tick, naya banner system.' });
+        notes: 'Version 4.0 — Naya login: Username + Gmail + Password, code se ID banti hai.' });
     }
     if (p === '/api/banner' && req.method === 'GET') {
       // v3.9: Admin panel se set kiya class banner. Na ho to khali — app local banner dikhata hai.
