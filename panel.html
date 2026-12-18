@@ -167,7 +167,7 @@ tr:last-child td{border-bottom:none}
       <div style="margin-bottom:14px"><button class="btn small" id="refreshUsersBtn" type="button">🔄 Refresh</button> <span id="usersModeNote" style="font-size:13px;color:#737373"></span></div>
       <div class="panel" style="padding:6px 8px">
         <table>
-          <thead><tr><th>User</th><th>Followers</th><th>Posts</th><th>Status</th><th>Verified</th><th>Actions</th></tr></thead>
+          <thead><tr><th>User</th><th>Phone</th><th>Followers</th><th>Posts</th><th>Status</th><th>Verified</th><th>Actions</th></tr></thead>
           <tbody id="usersTable"></tbody>
         </table>
         <div class="empty-note hidden" id="usersEmpty">Koi user nahi bacha.</div>
@@ -200,7 +200,21 @@ tr:last-child td{border-bottom:none}
         <div class="card"><div class="lbl">Active Blue Tick</div><div class="val" id="rkActive">0</div><div class="delta">abhi tick wale bacche</div></div>
       </div>
       <div class="panel">
+        <h2>🏅 Leaderboard — sab baccho me rank</h2>
+        <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;flex-wrap:wrap">
+          <label style="font-size:14px;font-weight:600">Test:</label>
+          <select id="lbTest" style="padding:8px 10px;border:1px solid #dbdbdb;border-radius:8px;font-size:14px"></select>
+          <button type="button" class="btn small" id="lbRefresh">🔄 Refresh</button>
+          <span id="lbNote" style="color:#737373;font-size:13px"></span>
+        </div>
+        <table>
+          <thead><tr><th>Rank</th><th>Naam</th><th>Username</th><th>Phone</th><th>Best Score</th><th>Blue Tick</th><th>Action</th></tr></thead>
+          <tbody id="lbTable"></tbody>
+        </table>
+      </div>
+      <div class="panel">
         <h2>Saare test results <button type="button" class="btn small" id="rkRefresh" style="float:right">🔄 Refresh</button></h2>
+        <input type="text" id="rkSearch" placeholder="🔍 Username, naam ya number se khojo…" style="width:100%;padding:10px 12px;border:1px solid #dbdbdb;border-radius:10px;font-size:14px;margin-bottom:10px;box-sizing:border-box">
         <div id="rankersNote" style="color:#737373;font-size:13px;margin-bottom:10px"></div>
         <table>
           <thead><tr><th>Username</th><th>Test</th><th>Score</th><th>Rank</th><th>Tareekh</th><th>Blue Tick</th><th>Action</th></tr></thead>
@@ -311,7 +325,7 @@ function firstNum(obj,keys,fb){if(!obj)return fb;for(var i=0;i<keys.length;i++){
 function normAdminUser(e){
  if(!e||typeof e!=="object")return null;
  var un=e.username||e.user||"";if(!un)return null;
- return {username:un,name:e.name||e.fullName||un,avatar:e.avatar||e.photo||("https://picsum.photos/seed/"+encodeURIComponent(un)+"/200/200"),followers:cntVal(e.followers),following:cntVal(e.following),blocked:!!(e.blocked||e.isBlocked||e.status==="blocked"),verified:!!(e.verified||e.isVerified)};
+ return {username:un,name:e.name||e.fullName||un,phone:e.phone||"",avatar:e.avatar||e.photo||("https://picsum.photos/seed/"+encodeURIComponent(un)+"/200/200"),followers:cntVal(e.followers),following:cntVal(e.following),blocked:!!(e.blocked||e.isBlocked||e.status==="blocked"),verified:!!(e.verified||e.isVerified)};
 }
 function normAdminPost(e){
  if(!e||typeof e!=="object")return null;
@@ -333,7 +347,7 @@ function refreshData(){
  var base=adminServer();
  if(!base){liveMode=false;liveUsers=null;livePosts=null;liveStats=null;$("serverWarn").classList.add("hidden");updateModeUI();renderAll();return;}
  Promise.all([
-   fetch(base+"/api/users").then(function(r){if(!r.ok)throw new Error("users");return r.json();}),
+   fetch(base+"/api/admin/users",{headers:{"x-admin-key":adminKey()}}).then(function(r){if(!r.ok)throw new Error("users");return r.json();}).catch(function(){return fetch(base+"/api/users").then(function(r){if(!r.ok)throw new Error("users");return r.json();});}),
    fetch(base+"/api/posts").then(function(r){if(!r.ok)throw new Error("posts");return r.json();}),
    fetch(base+"/api/admin/stats",{headers:{"x-admin-key":adminKey()}}).then(function(r){return r.ok?r.json():null;}).catch(function(){return null;})
  ]).then(function(res){
@@ -388,6 +402,9 @@ navItems.forEach(function(btn){
 });
 
 var rkBtn=$("rkRefresh");if(rkBtn)rkBtn.addEventListener("click",renderRankers);
+var rkSearchEl=$("rkSearch");if(rkSearchEl)rkSearchEl.addEventListener("input",renderRankersTable);
+var lbSelEl=$("lbTest");if(lbSelEl)lbSelEl.addEventListener("change",renderLeaderboard);
+var lbBtn=$("lbRefresh");if(lbBtn)lbBtn.addEventListener("click",renderRankers);
 
 /* ============ Renders ============ */
 function postCountFor(un){return curPosts().filter(function(p){return p.user===un;}).length;}
@@ -426,6 +443,7 @@ function renderUsers(){
  curUsers().forEach(function(u){
    var tr=document.createElement("tr");
    tr.innerHTML='<td><div class="user-cell"><img src="'+u.avatar+'" alt="">'+esc(u.username)+(u.verified?BADGE_ADMIN:"")+'</div><div style="color:#737373;font-size:12px;margin-top:2px">'+esc(u.name)+'</div></td>'+
+   '<td>'+(u.phone?esc(u.phone):'<span style="color:#737373">—</span>')+'</td>'+
    '<td>'+fmt(u.followers)+'</td><td>'+postCountFor(u.username)+'</td>'+
    '<td><span class="status'+(u.blocked?" blocked":"")+'">'+(u.blocked?"Blocked":"Active")+'</span></td>'+
    '<td>'+(u.verified?'<span class="status" style="background:#e7f3fe;color:#0095f6">✔ Verified</span>':'<span style="color:#737373">—</span>')+'</td>'+
@@ -514,31 +532,78 @@ function tickStatus(until){
  if(until>Date.now())return '<span class="status" style="background:#e7f3fe;color:#0095f6">✔ Active — '+fmtDate(until)+' tak</span>';
  return '<span class="status blocked">Expired ('+fmtDate(until)+')</span>';
 }
+var rkData={results:[],ticks:{},info:{},tests:[]};
+function rankLabel(r){return r===1?"🥇 1st":(r===2?"🥈 2nd":(r===3?"🥉 3rd":(r?r+"th":"—")));}
+function tickButtons(tr,username){
+ tr.querySelector('[data-act="tick3"]').addEventListener("click",function(){
+  adminCall("/api/admin/test-tick",{username:username,days:3}).then(function(x){if(!x.ok)throw new Error("bad");toast(username+" ko 3 din ka Blue Tick mila ✔");renderRankers();}).catch(function(){toast("Tick nahi hua — server check karo");});
+ });
+ tr.querySelector('[data-act="tick0"]').addEventListener("click",function(){
+  adminCall("/api/admin/test-tick",{username:username,days:0}).then(function(x){if(!x.ok)throw new Error("bad");toast(username+" ka tick hata diya");renderRankers();}).catch(function(){toast("Tick nahi hata — server check karo");});
+ });
+}
+function renderRankersTable(){
+ var tb=$("rankersTable");if(!tb)return;
+ var q=($("rkSearch")?$("rkSearch").value:"").trim().toLowerCase();
+ var results=rkData.results;
+ if(q){
+  results=results.filter(function(r){
+   var info=rkData.info[r.username]||{};
+   return (r.username||"").toLowerCase().indexOf(q)>-1||(info.name||"").toLowerCase().indexOf(q)>-1||(info.phone||"").indexOf(q)>-1||(r.test||"").toLowerCase().indexOf(q)>-1;
+  });
+ }
+ var note=$("rankersNote");
+ if(note)note.textContent="Dikha raha hu "+Math.min(results.length,100)+" / "+rkData.results.length+" results"+(q?(" — khoj: \""+q+"\""):"")+" (ek baar me top 100)";
+ tb.innerHTML="";
+ results.slice(0,100).forEach(function(r){
+  var until=rkData.ticks[r.username]||0;
+  var info=rkData.info[r.username]||{};
+  var tr=document.createElement("tr");
+  tr.innerHTML='<td><b>'+esc(r.username)+'</b>'+(info.name?'<div style="color:#737373;font-size:12px">'+esc(info.name)+(info.phone?" · "+esc(info.phone):"")+'</div>':"")+'</td><td>'+esc(r.test||"")+'</td><td>'+r.score+'/'+r.total+' ('+r.pct+'%)</td><td>'+rankLabel(r.rank)+'</td><td>'+fmtDate(r.at)+'</td><td>'+tickStatus(until)+'</td>'+
+  '<td><div class="actions"><button type="button" class="btn small" data-act="tick3">3 din tick do</button><button type="button" class="btn small grey" data-act="tick0">Tick hatao</button></div></td>';
+  tickButtons(tr,r.username);
+  tb.appendChild(tr);
+ });
+}
+function renderLeaderboard(){
+ var tb=$("lbTable");if(!tb)return;
+ var sel=$("lbTest");var test=sel?sel.value:"";
+ var note=$("lbNote");
+ if(!adminServer()||!test){tb.innerHTML="";if(note)note.textContent=adminServer()?"Abhi koi test nahi hua.":"Server URL set karo (Settings).";return;}
+ fetch(adminServer()+"/api/leaderboard?test="+encodeURIComponent(test)+"&limit=100").then(function(r){if(!r.ok)throw new Error("bad");return r.json();}).then(function(j){
+  var top=(j&&j.top)||[];
+  if(note)note.textContent="Kul "+((j&&j.totalStudents)||0)+" bacche — top "+top.length+" dikha raha hu";
+  tb.innerHTML="";
+  top.forEach(function(x){
+   var info=rkData.info[x.username]||{};
+   var tr=document.createElement("tr");
+   tr.innerHTML='<td><b>'+rankLabel(x.rank)+'</b></td><td>'+esc(x.name||x.username)+'</td><td>'+esc(x.username)+'</td><td>'+(info.phone?esc(info.phone):"—")+'</td><td>'+x.score+'/'+x.total+' ('+x.pct+'%)</td><td>'+tickStatus(rkData.ticks[x.username]||0)+'</td>'+
+   '<td><div class="actions"><button type="button" class="btn small" data-act="tick3">3 din tick do</button><button type="button" class="btn small grey" data-act="tick0">Tick hatao</button></div></td>';
+   tickButtons(tr,x.username);
+   tb.appendChild(tr);
+  });
+ }).catch(function(){if(note)note.textContent="Leaderboard nahi mila — server check karo.";});
+}
 function renderRankers(){
  var tb=$("rankersTable");if(!tb)return;
  var note=$("rankersNote");
- if(!adminServer()){tb.innerHTML="";$("rkTotal").textContent=0;$("rkActive").textContent=0;if(note)note.textContent="Server URL set karo (Settings) — Test Rankers live server se aayenge.";return;}
+ if(!adminServer()){tb.innerHTML="";$("rkTotal").textContent=0;$("rkActive").textContent=0;if(note)note.textContent="Server URL set karo (Settings) — Test Rankers live server se aayenge.";renderLeaderboard();return;}
  fetch(adminServer()+"/api/admin/test-results",{headers:{"x-admin-key":adminKey()}}).then(function(r){if(!r.ok)throw new Error("bad");return r.json();}).then(function(j){
-  var results=(j&&j.results)||[],ticks={};
-  ((j&&j.ticks)||[]).forEach(function(t){ticks[t.username]=t.testTickUntil||0;});
+  var results=(j&&j.results)||[],ticks={},info={};
+  ((j&&j.ticks)||[]).forEach(function(t){ticks[t.username]=t.testTickUntil||0;info[t.username]={name:t.name||"",phone:t.phone||""};});
+  rkData={results:results,ticks:ticks,info:info,tests:(j&&j.tests)||[]};
   var active=0;Object.keys(ticks).forEach(function(k){if(ticks[k]>Date.now())active++;});
   $("rkTotal").textContent=results.length;$("rkActive").textContent=active;
-  if(note)note.textContent=results.length?("Kul "+results.length+" results · abhi "+active+" baccho ke paas active Blue Tick hai"):"Abhi koi test result nahi aaya.";
-  tb.innerHTML="";
-  var medals={1:"🥇 1st",2:"🥈 2nd",3:"🥉 3rd",0:"—"};
-  results.forEach(function(r){
-   var until=ticks[r.username]||0;
-   var tr=document.createElement("tr");
-   tr.innerHTML='<td><b>'+esc(r.username)+'</b></td><td>'+esc(r.test||"")+'</td><td>'+r.score+'/'+r.total+' ('+r.pct+'%)</td><td>'+(medals[r.rank]||"—")+'</td><td>'+fmtDate(r.at)+'</td><td>'+tickStatus(until)+'</td>'+
-   '<td><div class="actions"><button type="button" class="btn small" data-act="tick3">3 din tick do</button><button type="button" class="btn small grey" data-act="tick0">Tick hatao</button></div></td>';
-   tr.querySelector('[data-act="tick3"]').addEventListener("click",function(){
-    adminCall("/api/admin/test-tick",{username:r.username,days:3}).then(function(x){if(!x.ok)throw new Error("bad");toast(r.username+" ko 3 din ka Blue Tick mila ✔");renderRankers();}).catch(function(){toast("Tick nahi hua — server check karo");});
-   });
-   tr.querySelector('[data-act="tick0"]').addEventListener("click",function(){
-    adminCall("/api/admin/test-tick",{username:r.username,days:0}).then(function(x){if(!x.ok)throw new Error("bad");toast(r.username+" ka tick hata diya");renderRankers();}).catch(function(){toast("Tick nahi hata — server check karo");});
-   });
-   tb.appendChild(tr);
-  });
+  var sel=$("lbTest");
+  if(sel){
+   var cur=sel.value;
+   sel.innerHTML="";
+   rkData.tests.forEach(function(t){var o=document.createElement("option");o.value=t;o.textContent=t;sel.appendChild(o);});
+   if(cur&&rkData.tests.indexOf(cur)>-1)sel.value=cur;
+   else if(rkData.tests.indexOf("Live Test")>-1)sel.value="Live Test";
+  }
+  renderRankersTable();
+  renderLeaderboard();
  }).catch(function(){if(note)note.textContent="Server se Test Rankers nahi mile — server URL/key check karo.";});
 }
 function renderAll(){renderDashboard();renderUsers();renderPosts();renderReports();renderRankers();}
