@@ -176,10 +176,9 @@ tr:last-child td{border-bottom:none}
     <input id="adminPass" type="password" placeholder="Password" autocomplete="current-password">
     <input id="adminPass2" type="password" placeholder="Password fir se likho (confirm)" autocomplete="new-password" style="display:none">
     <input id="setupKey" type="password" placeholder="Setup Key (server secret)" autocomplete="off" style="display:none">
-    <input id="loginServer" type="text" placeholder="Server URL (https://.../functions/v1/api)" autocomplete="off">
     <div class="login-err" id="loginErr"></div>
     <button class="btn" id="loginBtn" style="width:100%">Login karo</button>
-    <div class="login-hint" id="loginHint">Admin ID: <b>sagar</b> · Password tumne pehli baar jo set kiya tha wahi lagega.</div>
+    <div class="login-hint" id="loginHint">Admin ID: <b>sagarjha</b> · Password tumne pehli baar jo set kiya tha wahi lagega.</div>
   </div>
 </section>
 
@@ -361,10 +360,6 @@ tr:last-child td{border-bottom:none}
           <label class="switch"><input type="checkbox" id="setSignups" checked><span class="slider"></span></label>
         </div>
         <div class="setting-row">
-          <div><div class="s-title">Server URL</div><div class="s-desc">Live mode ke liye backend server ka address (e.g. http://192.168.1.5:3000)</div></div>
-          <input type="text" id="setServerUrl" placeholder="http://...">
-        </div>
-        <div class="setting-row">
           <div><div class="s-title">Admin Key</div><div class="s-desc">Server admin API ke liye x-admin-key header</div></div>
           <input type="text" id="setAdminKey" value="gramwasi-admin-123">
         </div>
@@ -474,7 +469,7 @@ var settings=loadJSON(SETTINGS_KEY,{appName:"GramWasi",maintenance:false,signups
 
 /* ============ Live server mode ============ */
 var liveMode=false,liveUsers=null,livePosts=null,liveStats=null;
-function adminServer(){try{return (localStorage.getItem("gramwasi_admin_v3_server")||"").trim().replace(/\/+$/,"");}catch(e){return "";}}
+function adminServer(){return "https://fmkcmxaocciqnzegbzxk.supabase.co/functions/v1/api";}
 function adminKey(){try{return localStorage.getItem("gramwasi_admin_v3_key")||"gramwasi-admin-123";}catch(e){return "gramwasi-admin-123";}}
 function adminToken(){try{return localStorage.getItem("gw_admin_token")||"";}catch(e){return "";}}
 function adminHeaders(extra){var h={};if(extra)for(var k in extra)h[k]=extra[k];var t=adminToken();if(t)h["x-admin-token"]=t;h["x-admin-key"]=adminKey();return h;}
@@ -530,11 +525,7 @@ function refreshData(){
 /* ============ Login (Admin ID + Password, server token) ============ */
 var SESSION_KEY="gramwasi_admin_v3_session";
 var loginMode="login"; // "login" | "set"
-function loginServerUrl(){
- var v=($("loginServer").value||"").trim().replace(/\/+$/,"");
- if(v){try{localStorage.setItem("gramwasi_admin_v3_server",v);}catch(e){}}
- return v||adminServer();
-}
+function loginServerUrl(){return adminServer();}
 function setLoginMode(mode){
  loginMode=mode;
  if(mode==="set"){
@@ -557,17 +548,17 @@ function setLoginMode(mode){
 }
 function checkAuthState(){
  var base=loginServerUrl();
- if(!base){$("loginErr").textContent="Server URL dalo (upar wala box) — fir login hoga.";return Promise.resolve();}
+ if(!base){$("loginErr").textContent="Server se connect nahi hua — net check karke dobara try karo.";return Promise.resolve();}
  return fetch(base+"/api/admin/auth-status",{headers:adminHeaders()}).then(function(r){return r.json();}).then(function(j){
    if(j&&j.id){$("adminUser").value=j.id;}
    if(j&&j.tokenValid){enterAdmin();return;}
    setLoginMode(j&&j.hasPassword?"login":"set");
- }).catch(function(){$("loginErr").textContent="Server se connect nahi hua — Server URL check karo.";});
+ }).catch(function(){$("loginErr").textContent="Server se connect nahi hua — net check karke dobara try karo.";});
 }
 function doLogin(){
  var u=$("adminUser").value.trim(),p=$("adminPass").value;
  var base=loginServerUrl();
- if(!base){$("loginErr").textContent="Server URL dalo (upar wala box) — fir login hoga.";return;}
+ if(!base){$("loginErr").textContent="Server se connect nahi hua — net check karke dobara try karo.";return;}
  if(!u||!p){$("loginErr").textContent="Admin ID aur password dono dalo.";return;}
  $("loginBtn").disabled=true;$("loginErr").textContent="";
  function fail(msg){$("loginBtn").disabled=false;$("loginErr").textContent=msg;}
@@ -583,20 +574,18 @@ function doLogin(){
    var sk=$("setupKey").value.trim();
    if(!sk){fail("Setup Key dalo — bina sahi Setup Key ke password set nahi hoga.");return;}
    fetch(base+"/api/admin/set-password",{method:"POST",headers:{"Content-Type":"application/json","x-admin-key":sk},body:JSON.stringify({id:u,password:p})})
-   .then(function(r){return r.json();}).then(done).catch(function(){fail("Server se connect nahi hua — Server URL check karo.");});
+   .then(function(r){return r.json();}).then(done).catch(function(){fail("Server se connect nahi hua — net check karke dobara try karo.");});
  }else{
    fetch(base+"/api/admin/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:u,password:p})})
    .then(function(r){return r.json();}).then(function(j){
      if(j&&j.needSet){setLoginMode("set");fail("Pehli baar hai — pehle apna password banao.");$("loginBtn").disabled=false;return;}
      done(j);
-   }).catch(function(){fail("Server se connect nahi hua — Server URL check karo.");});
+   }).catch(function(){fail("Server se connect nahi hua — net check karke dobara try karo.");});
  }
 }
 $("loginBtn").addEventListener("click",doLogin);
 $("adminPass").addEventListener("keydown",function(e){if(e.key==="Enter")doLogin();});
 $("adminPass2").addEventListener("keydown",function(e){if(e.key==="Enter")doLogin();});
-$("loginServer").value=adminServer();
-$("loginServer").addEventListener("change",checkAuthState);
 $("adminLogout").addEventListener("click",function(){
  var t=adminToken(),base=adminServer();
  if(t&&base){fetch(base+"/api/admin/logout",{method:"POST",headers:adminHeaders({"Content-Type":"application/json"}),body:JSON.stringify({token:t})}).catch(function(){});}
@@ -796,7 +785,7 @@ function renderLeaderboard(){
  var tb=$("lbTable");if(!tb)return;
  var sel=$("lbTest");var test=sel?sel.value:"";
  var note=$("lbNote");
- if(!adminServer()||!test){tb.innerHTML="";if(note)note.textContent=adminServer()?"Abhi koi test nahi hua.":"Server URL set karo (Settings).";return;}
+ if(!adminServer()||!test){tb.innerHTML="";if(note)note.textContent=adminServer()?"Abhi koi test nahi hua.":"Server se connect nahi hua.";return;}
  fetch(adminServer()+"/api/leaderboard?test="+encodeURIComponent(test)+"&limit=100").then(function(r){if(!r.ok)throw new Error("bad");return r.json();}).then(function(j){
   var top=(j&&j.top)||[];
   if(note)note.textContent="Kul "+((j&&j.totalStudents)||0)+" bacche — top "+top.length+" dikha raha hu";
@@ -815,7 +804,7 @@ function renderLeaderboard(){
 function renderRankers(){
  var tb=$("rankersTable");if(!tb)return;
  var note=$("rankersNote");
- if(!adminServer()){tb.innerHTML="";$("rkTotal").textContent=0;$("rkActive").textContent=0;if(note)note.textContent="Server URL set karo (Settings) — Test Rankers live server se aayenge.";renderLeaderboard();return;}
+ if(!adminServer()){tb.innerHTML="";$("rkTotal").textContent=0;$("rkActive").textContent=0;if(note)note.textContent="Server se connect nahi hua.";renderLeaderboard();return;}
  fetch(adminServer()+"/api/admin/test-results",{headers:adminHeaders()}).then(function(r){if(!r.ok)throw new Error("bad");return r.json();}).then(function(j){
   var results=(j&&j.results)||[],ticks={},info={};
   ((j&&j.ticks)||[]).forEach(function(t){ticks[t.username]=t.testTickUntil||0;info[t.username]={name:t.name||"",phone:t.phone||"",email:t.email||""};});
@@ -1052,7 +1041,7 @@ function ptNote(msg,err){var n=$("ptNote");if(n){n.textContent=msg||"";n.style.c
 function renderPermTicks(){
  var tb=$("ptTable");if(!tb)return;
  var base=adminServer();
- if(!base){tb.innerHTML='<tr><td colspan="4" style="color:#737373">Server URL Settings me set karo, fir list aayegi.</td></tr>';return;}
+ if(!base){tb.innerHTML='<tr><td colspan="4" style="color:#737373">Server se connect nahi hua.</td></tr>';return;}
  fetch(base+"/api/admin/permanent-ticks",{headers:adminHeaders()}).then(function(r){return r.json();}).then(function(j){
    var list=(j&&j.users)||[];
    if(!list.length){tb.innerHTML='<tr><td colspan="4" style="color:#737373">Abhi kisi ko permanent tick nahi hai.</td></tr>';return;}
@@ -1151,7 +1140,6 @@ function applySettings(){
  $("setSignups").checked=settings.signups!==false;
  $("sideAppName").textContent=settings.appName||"GramWasi";
  document.title=(settings.appName||"GramWasi")+" Admin";
- $("setServerUrl").value=adminServer();
  $("setAdminKey").value=adminKey();
  updateModeUI();
 }
@@ -1161,7 +1149,7 @@ $("chgPassBtn").addEventListener("click",function(){
  if(!oldP||!newP){m("Purana aur naya password dono dalo.");return;}
  if(newP.length<6){m("Naya password kam se kam 6 akshar ka rakho.");return;}
  if(newP!==newP2){m("Naya password dono baar ek jaisa likho.");return;}
- var base=adminServer();if(!base){m("Server URL set nahi hai.");return;}
+ var base=adminServer();if(!base){m("Server se connect nahi hua.");return;}
  $("chgPassBtn").disabled=true;
  fetch(base+"/api/admin/change-password",{method:"POST",headers:adminHeaders({"Content-Type":"application/json"}),body:JSON.stringify({token:adminToken(),oldPassword:oldP,newPassword:newP})})
  .then(function(r){return r.json();}).then(function(j){
@@ -1175,10 +1163,8 @@ $("saveSettings").addEventListener("click",function(){
  settings.maintenance=$("setMaintenance").checked;
  settings.signups=$("setSignups").checked;
  saveJSON(SETTINGS_KEY,settings);
- var sv=$("setServerUrl").value.trim().replace(/\/+$/,"");
  var ak=$("setAdminKey").value.trim()||"gramwasi-admin-123";
  try{
-   if(sv)localStorage.setItem("gramwasi_admin_v3_server",sv);else localStorage.removeItem("gramwasi_admin_v3_server");
    localStorage.setItem("gramwasi_admin_v3_key",ak);
  }catch(e){}
  applySettings();
