@@ -30,7 +30,7 @@ globalThis.Buffer = __gwBuffer;
 // keys set hoti hain jo sach me maujud hain.
 {
   const __gwEnv = {};
-  for (const __gwK of ["SUPABASE_URL", "SUPABASE_ANON_KEY", "ADMIN_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "SMTP_URL", "RESEND_API_KEY", "BREVO_API_KEY", "MAIL_FROM", "MAIL_FROM_EMAIL"]) {
+  for (const __gwK of ["SUPABASE_URL", "SUPABASE_ANON_KEY", "ADMIN_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "SMTP_URL", "RESEND_API_KEY", "BREVO_API_KEY", "MAIL_FROM", "MAIL_FROM_EMAIL", "FAST2SMS_API_KEY", "FAST2SMS_SENDER_ID", "FAST2SMS_TEMPLATE_ID"]) {
     const __gwV = Deno.env.get(__gwK);
     if (__gwV !== undefined) __gwEnv[__gwK] = __gwV;
   }
@@ -68,8 +68,6 @@ const require = (id) => {
 const __dirname = new URL(".", import.meta.url).pathname;
 
 // ============================================================================
-// ===== neeche: server.js ka code (sirf createServer/listen/exports hata) =====
-// ============================================================================
 // GramWasi backend server — zero-dependency Node.js
 // Run: node server.js   (PORT env, default 8080)
 // Data: SUPABASE_URL + SUPABASE_ANON_KEY set ho to Supabase (permanent, shared),
@@ -81,7 +79,9 @@ const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
 
+const PORT = process.env.PORT || 8080;
 const ADMIN_KEY = process.env.ADMIN_KEY || 'gramwasi-admin-123';
+const ADMIN_ID = 'sagar'; // Admin Panel login ID (password Sagar pehli baar khud set karega)
 const GW_OWNER = 'sagarjha'; // Owner account — sirf isko extra powers (rename/verify/delete)
 function isOwnerUser(u) { return !!u && (u.username === GW_OWNER || (db.owners || []).indexOf(u.username) >= 0); }
 const DATA_FILE = process.env.GRAMWASI_DATA_FILE || (process.env.VERCEL || process.env.NETLIFY ? '/tmp/gramwasi-data.json' : path.join(__dirname, 'data.json'));
@@ -240,7 +240,7 @@ function ensureWallpaperSeeds() {
   } catch (e) { console.warn('[wp15] seed fail:', (e && e.message) || e); }
 }
 function normalizeDb(d) {
-  const out = { users: [], posts: [], messages: [], stories: [], notifications: [], reports: [], signals: [], ytLikes: {}, testResults: [], testBest: {}, tgPhones: {}, otps: {}, pendingLinks: {}, phoneTokens: {}, seq: 1 };
+  const out = { users: [], posts: [], messages: [], stories: [], notifications: [], reports: [], signals: [], ytLikes: {}, testResults: [], testBest: {}, tgPhones: {}, otps: {}, otpsEmail: {}, pendingLinks: {}, phoneTokens: {}, emailTokens: {}, liveTests: [], liveResults: {}, seq: 1 };
   if (d && typeof d === 'object') {
     if (Array.isArray(d.users)) out.users = d.users;
     if (Array.isArray(d.posts)) out.posts = d.posts;
@@ -259,8 +259,19 @@ function normalizeDb(d) {
     if (plainObj(d.testBest)) out.testBest = d.testBest;
     if (plainObj(d.tgPhones)) out.tgPhones = d.tgPhones;
     if (plainObj(d.otps)) out.otps = d.otps;
+    // v3.8: Email OTP fields
+    if (plainObj(d.otpsEmail)) out.otpsEmail = d.otpsEmail;
     if (plainObj(d.pendingLinks)) out.pendingLinks = d.pendingLinks;
     if (plainObj(d.phoneTokens)) out.phoneTokens = d.phoneTokens;
+    if (plainObj(d.emailTokens)) out.emailTokens = d.emailTokens;
+    // v3.8: Scheduled Live Tests (prize wale) + results
+    if (Array.isArray(d.liveTests)) out.liveTests = d.liveTests;
+    if (plainObj(d.liveResults)) out.liveResults = d.liveResults;
+    // v3.8: Admin Panel ID+password login (hash + session tokens)
+    if (typeof d.adminPassHash === 'string' && d.adminPassHash) out.adminPassHash = d.adminPassHash;
+    if (typeof d.adminSalt === 'string' && d.adminSalt) out.adminSalt = d.adminSalt;
+    if (plainObj(d.adminTokens)) out.adminTokens = d.adminTokens;
+    if (plainObj(d.adminLoginFails)) out.adminLoginFails = d.adminLoginFails;
     if (d.ytLikes && typeof d.ytLikes === 'object' && !Array.isArray(d.ytLikes)) {
       for (const k of Object.keys(d.ytLikes)) {
         if (Array.isArray(d.ytLikes[k])) out.ytLikes[k] = d.ytLikes[k].filter(x => typeof x === 'string').slice(-50);
@@ -272,6 +283,9 @@ function normalizeDb(d) {
   // Migration: purane user records me display name nahi hota tha — name na
   // ho to username hi name maan lo (app har user ka name dikhata hai).
   out.users.forEach(u => { if (u && typeof u === 'object' && !u.name) u.name = u.username; });
+  if (!Array.isArray(out.liveTests)) out.liveTests = [];
+  out.liveTests = out.liveTests.map(normalizeLiveTestRec).filter(Boolean);
+  if (!out.liveResults || typeof out.liveResults !== 'object' || Array.isArray(out.liveResults)) out.liveResults = {};
   out.posts.forEach(migratePost);
   out.messages.forEach(foldLegacyReaction);
   ensureSeedReels(out);
@@ -323,21 +337,55 @@ function normPhone(p) {
   return /^[6-9]\d{9}$/.test(d) ? d : '';
 }
 function otpHash(phone, code) { return hash('otp:' + phone + ':' + code); }
-// OTP banao + save karo (5 min expiry). Rate limit caller check karta hai.
-function makeOtp(phone) {
-  const code = String(Math.floor(100000 + Math.random() * 900000));
-  db.otps = db.otps || {};
-  const prev = db.otps[phone] || {};
+function emailOtpHash(email, code) { return hash('eotp:' + email + ':' + code); }
+// v3.8: OTP ab 4 ank ka hai (email / Telegram / SMS — sab par).
+// 4-digit kamzor hota hai, isliye sakhti: 5 min expiry, 3 galat par OTP
+// invalid + 60 sec tak naya OTP nahi, aur 10 minute me max 3 OTP.
+function makeOtpRec(store, key, hashFn) {
+  const code = String(Math.floor(1000 + Math.random() * 9000));
+  const prev = store[key] || {};
   const now = Date.now();
   const win = (now - (prev.winStart || 0) < 10 * 60 * 1000) ? prev : { winStart: now, count: 0 };
-  db.otps[phone] = { hash: otpHash(phone, code), exp: now + 5 * 60 * 1000, tries: 0, sentAt: now, count: (win.count || 0) + 1, winStart: win.winStart || now };
+  store[key] = { hash: hashFn(key, code), exp: now + 5 * 60 * 1000, tries: 0, sentAt: now, count: (win.count || 0) + 1, winStart: win.winStart || now, cooldownUntil: prev.cooldownUntil || 0 };
   return code;
 }
-function otpRateOk(phone) {
-  const o = (db.otps || {})[phone];
+function makeOtp(phone) {
+  db.otps = db.otps || {};
+  return makeOtpRec(db.otps, phone, otpHash);
+}
+function makeEmailOtp(email) {
+  db.otpsEmail = db.otpsEmail || {};
+  return makeOtpRec(db.otpsEmail, email, emailOtpHash);
+}
+function otpRecRateOk(o) {
   if (!o) return true;
-  if (Date.now() - (o.winStart || 0) >= 10 * 60 * 1000) return true;
+  const now = Date.now();
+  if ((o.cooldownUntil || 0) > now) return false; // 3 galat ke baad 60s ki rok
+  if (now - (o.winStart || 0) >= 10 * 60 * 1000) return true;
   return (o.count || 0) < 3;
+}
+function otpRateOk(phone) { return otpRecRateOk((db.otps || {})[phone]); }
+function emailOtpRateOk(email) { return otpRecRateOk((db.otpsEmail || {})[email]); }
+// OTP record ko khatam karo par rate-limit count/cooldown bana rahe.
+// lock=true (3 galat tries) par 60 sec ka cooldown lagta hai.
+function killOtpRec(store, key, lock) {
+  const o = store[key] || {};
+  store[key] = { hash: '', exp: 0, tries: 0, sentAt: o.sentAt || 0, count: o.count || 0, winStart: o.winStart || 0, cooldownUntil: lock ? Date.now() + 60 * 1000 : (o.cooldownUntil || 0) };
+}
+// Ek OTP verify karo. {ok:true} ya {error} deta hai; caller saveDb karega.
+function verifyOtpRec(store, key, code, hashFn) {
+  const o = store[key];
+  if (!o || !o.hash) return { error: 'OTP nahi mila — pehle OTP mangao' };
+  if (Date.now() > (o.exp || 0)) { killOtpRec(store, key, false); return { error: 'OTP expire ho gaya — naya mangao' }; }
+  if ((o.tries || 0) >= 3) { killOtpRec(store, key, true); return { error: 'OTP band ho gaya — 1 minute baad naya mangao' }; }
+  if (hashFn(key, code) !== o.hash) {
+    o.tries = (o.tries || 0) + 1;
+    const left = 3 - o.tries;
+    if (left <= 0) { killOtpRec(store, key, true); return { error: 'OTP band ho gaya — 1 minute baad naya mangao' }; }
+    return { error: 'galat OTP — ' + left + ' mauka bacha hai' };
+  }
+  killOtpRec(store, key, false);
+  return { ok: true };
 }
 async function sendOtpToChat(phone, chatId) {
   const code = makeOtp(phone);
@@ -346,6 +394,31 @@ async function sendOtpToChat(phone, chatId) {
     await tgCall('sendMessage', { chat_id: chatId, text: 'GramWasi OTP: ' + code + ' — 5 minute ke liye hai. Kisi ko mat batao.' });
   }
   return code;
+}
+// v3.8: Email OTP bhejo (Brevo/Resend/SMTP — sendMail ke through).
+async function sendOtpEmail(email, code) {
+  const html = '<div style="font-family:Arial,sans-serif;text-align:center;padding:24px">'
+    + '<h2 style="color:#111">GramWasi Test App</h2>'
+    + '<p style="color:#444">Tumhara login OTP hai:</p>'
+    + '<div style="font-size:42px;font-weight:900;letter-spacing:10px;color:#0095f6;margin:12px 0">' + code + '</div>'
+    + '<p style="color:#444">Ye OTP <b>5 minute</b> ke liye hai. Kisi ko mat batao.</p>'
+    + '<p style="color:#888;font-size:12px">Agar tumne OTP nahi manga to is email ko ignore karo.</p></div>';
+  const text = 'GramWasi Test App\n\nTumhara login OTP hai: ' + code + '\n\nYe OTP 5 minute ke liye hai. Kisi ko mat batao.';
+  return await sendMail(email, 'GramWasi OTP: ' + code, text, html);
+}
+// v3.8: SMS-ready hook (Fast2SMS). Key env me ho tabhi SMS jayega, warna
+// false — caller Telegram fallback chalata hai. Env: FAST2SMS_API_KEY,
+// FAST2SMS_SENDER_ID + FAST2SMS_TEMPLATE_ID (DLT route ke liye, optional).
+async function sendSmsOtp(phone, code) {
+  const key = process.env.FAST2SMS_API_KEY || '';
+  if (!key) return false;
+  try {
+    const payload = (process.env.FAST2SMS_TEMPLATE_ID && process.env.FAST2SMS_SENDER_ID)
+      ? { route: 'dlt', sender_id: process.env.FAST2SMS_SENDER_ID, message: process.env.FAST2SMS_TEMPLATE_ID, variables_values: code, numbers: phone }
+      : { route: 'otp', variables_values: code, numbers: phone };
+    return await mailApi(process.env.FAST2SMS_API_URL || 'https://www.fast2sms.com/dev/bulkV2',
+      { authorization: key }, payload);
+  } catch (e) { return false; }
 }
 function loginResponse(u) {
   return { user: pub(u),
@@ -423,6 +496,118 @@ function leaderboardFor(test, limit) {
     return { username: r.username, name: r.name, score: r.score, total: r.total, pct: r.pct, rank };
   });
   return { top, totalStudents: rows.length, rows };
+}
+// ---------- v3.8: Scheduled Live Test (prize wala, koi payment nahi) ----------
+const LIVE_CLASS_KEYS = ['deled', 'class10', '12th-science', '12th-arts', '12th-commerce'];
+function liveClsOf(v) { return LIVE_CLASS_KEYS.includes(v) ? v : 'deled'; }
+function normalizePrizes(p) {
+  const src = (p && typeof p === 'object') ? p : {};
+  const one = (v) => typeof v === 'string' ? v.trim().slice(0, 80) : '';
+  return { first: one(src.first), second: one(src.second), third: one(src.third) };
+}
+function prizeForRank(prizes, rank) {
+  if (!prizes) return '';
+  return rank === 1 ? (prizes.first || '') : (rank === 2 ? (prizes.second || '') : (rank === 3 ? (prizes.third || '') : ''));
+}
+function normalizeLiveQuestions(arr) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const it of arr.slice(0, 200)) {
+    if (!it || typeof it !== 'object') continue;
+    const q = typeof it.q === 'string' ? it.q.trim() : '';
+    const opts = Array.isArray(it.opts) ? it.opts.map(o => String(o).trim()) : [];
+    let ans = Number(it.ans);
+    if (typeof it.ans === 'string' && /^[A-Da-d]$/.test(it.ans.trim())) ans = it.ans.trim().toUpperCase().charCodeAt(0) - 65;
+    if (!q || opts.length !== 4 || opts.some(o => !o) || !(ans >= 0 && ans <= 3)) continue;
+    out.push({ q, opts, ans, sol: typeof it.sol === 'string' ? it.sol.trim().slice(0, 500) : '', chapter: typeof it.chapter === 'string' ? it.chapter.trim().slice(0, 80) : '' });
+  }
+  return out;
+}
+function normalizeLiveTestRec(t) {
+  if (!t || typeof t !== 'object' || !t.id) return null;
+  const startsAt = Number(t.startsAt), endsAt = Number(t.endsAt);
+  if (!Number.isFinite(startsAt) || !Number.isFinite(endsAt) || endsAt <= startsAt) return null;
+  return { id: String(t.id), classKey: liveClsOf(t.classKey), title: (typeof t.title === 'string' && t.title.trim()) ? t.title.trim().slice(0, 80) : 'Live Test',
+    prizes: normalizePrizes(t.prizes), startsAt, endsAt, questions: normalizeLiveQuestions(t.questions), createdAt: Number(t.createdAt) || startsAt };
+}
+function liveStateOf(t, now) {
+  if (now < t.startsAt) return 'upcoming';
+  if (now <= t.endsAt) return 'live';
+  return 'ended';
+}
+function currentLiveTest(cls) {
+  const c = liveClsOf(cls);
+  const now = Date.now();
+  const list = (db.liveTests || []).filter(t => t.classKey === c);
+  if (!list.length) return { test: null, state: 'none', now };
+  const live = list.filter(t => liveStateOf(t, now) === 'live').sort((a, b) => a.endsAt - b.endsAt)[0];
+  if (live) return { test: live, state: 'live', now };
+  const up = list.filter(t => liveStateOf(t, now) === 'upcoming').sort((a, b) => a.startsAt - b.startsAt)[0];
+  if (up) return { test: up, state: 'upcoming', now };
+  const ended = list.slice().sort((a, b) => b.endsAt - a.endsAt)[0];
+  return { test: ended, state: 'ended', now };
+}
+function liveRankList(liveId) {
+  const res = (db.liveResults && db.liveResults[liveId]) || {};
+  const rows = Object.keys(res).map(un => {
+    const r = res[un] || {};
+    const u = byName(un);
+    return { username: un, name: (u && u.name) || un, phone: (u && u.phone) || '', email: (u && u.email) || '',
+      score: r.score || 0, total: r.total || 0, at: r.at || 0, answers: Array.isArray(r.answers) ? r.answers : [] };
+  });
+  // Rank: zyada sahi upar; tie par pehle submit karne wala upar
+  rows.sort((a, b) => (b.score - a.score) || (a.at - b.at) || (a.username < b.username ? -1 : 1));
+  rows.forEach((r, i) => { r.rank = i + 1; });
+  return rows;
+}
+// Live Test tick tiers (6 din): 100% = TOP (full blue), 1st = sky blue, 2nd = yellow, 3rd = black.
+// Tier priority: top > r1 > r2 > r3. Bahar hone par tick wapas nahi lete (upgrade hi hota hai).
+const LIVE_TICK_PRIORITY = { top: 4, r1: 3, r2: 2, r3: 1 };
+function liveTickTierFor(row) {
+  if (row.total > 0 && row.score === row.total) return 'top';
+  if (row.rank === 1) return 'r1';
+  if (row.rank === 2) return 'r2';
+  if (row.rank === 3) return 'r3';
+  return null;
+}
+function applyLiveTicks(liveId) {
+  const rows = liveRankList(liveId);
+  const until = Date.now() + 6 * 86400000;
+  rows.forEach(r => {
+    const tier = liveTickTierFor(r);
+    r.tier = tier;
+    if (!tier) return;
+    const u = byName(r.username);
+    if (!u) return;
+    const cur = (u.liveTick && u.liveTick.until > Date.now()) ? u.liveTick : null;
+    const curP = cur ? (LIVE_TICK_PRIORITY[cur.tier] || 0) : 0;
+    if (LIVE_TICK_PRIORITY[tier] >= curP) u.liveTick = { tier, until, liveId };
+  });
+  return rows;
+}
+function liveReviewFor(t, answers) {
+  return t.questions.map((q, i) => ({ q: q.q, opts: q.opts, ans: q.ans, sol: q.sol || '', sel: (answers && typeof answers[i] === 'number') ? answers[i] : -1, ok: !!answers && answers[i] === q.ans }));
+}
+function livePublic(cls, username) {
+  const { test: t, state, now } = currentLiveTest(cls);
+  if (!t) return { ok: true, state: 'none', cls: liveClsOf(cls), serverNow: now };
+  const rows = liveRankList(t.id);
+  const top3 = rows.slice(0, 3).map(r => ({ rank: r.rank, username: r.username, name: r.name, score: r.score, total: r.total, prize: prizeForRank(t.prizes, r.rank), tier: liveTickTierFor(r) }));
+  let myResult = null, review;
+  const u = username ? byName(username) : null;
+  if (u) {
+    const me = rows.find(r => r.username === u.username);
+    if (me) {
+      myResult = { score: me.score, total: me.total, at: me.at, rank: me.rank, totalStudents: rows.length, prize: prizeForRank(t.prizes, me.rank), blueTickUntil: (u.testTickUntil && u.testTickUntil > now) ? u.testTickUntil : 0, liveTick: (u.liveTick && u.liveTick.until > now) ? { tier: u.liveTick.tier, until: u.liveTick.until } : null, tier: liveTickTierFor(me) };
+      review = liveReviewFor(t, me.answers);
+    }
+  }
+  const out = { ok: true, state, cls: t.classKey, id: t.id, title: t.title, prizes: t.prizes,
+    startsAt: t.startsAt, endsAt: t.endsAt, serverNow: now, questionCount: t.questions.length,
+    totalStudents: rows.length, top3, myResult };
+  if (state === 'live') out.questions = t.questions.map(q => ({ q: q.q, opts: q.opts, chapter: q.chapter || '' })); // ans live me nahi bhejte
+  if (review) out.review = review;
+  return out;
 }
 function rankOfStudent(test, username) {
   const lb = leaderboardFor(test, 100000);
@@ -639,6 +824,33 @@ async function saveDb() {
   finally { pendingSaves--; }
 }
 function hash(p) { return crypto.createHash('sha256').update('gw:' + p).digest('hex'); }
+// ===== Admin Panel login (ID + password) =====
+function adminHashPw(pw, salt) { return crypto.createHash('sha256').update(salt + ':' + pw).digest('hex'); }
+function adminTokenValid(tok) {
+  if (!tok || typeof tok !== 'string') return false;
+  const t = (db.adminTokens || {})[tok];
+  return !!(t && t.exp > Date.now());
+}
+function pruneAdminTokens() {
+  db.adminTokens = db.adminTokens || {};
+  const now = Date.now();
+  for (const k of Object.keys(db.adminTokens)) if (!db.adminTokens[k] || db.adminTokens[k].exp <= now) delete db.adminTokens[k];
+}
+function issueAdminToken() {
+  pruneAdminTokens();
+  const tok = crypto.randomBytes(24).toString('hex');
+  db.adminTokens[tok] = { exp: Date.now() + 7 * 24 * 3600 * 1000, at: Date.now() };
+  return tok;
+}
+function setAdminPassword(pw) {
+  db.adminSalt = crypto.randomBytes(12).toString('hex');
+  db.adminPassHash = adminHashPw(pw, db.adminSalt);
+}
+function checkAdminPassword(pw) {
+  if (!db.adminPassHash || !db.adminSalt) return false;
+  const h = adminHashPw(String(pw || ''), db.adminSalt);
+  try { return crypto.timingSafeEqual(Buffer.from(h), Buffer.from(db.adminPassHash)); } catch (e) { return h === db.adminPassHash; }
+}
 // Real email sending needs a FREE mail service (koi paisa nahi lagta). Teen me se
 // koi ek env me set karo:
 //   1) RESEND_API_KEY  — resend.com free account ki API key (sabse asaan)
@@ -648,10 +860,15 @@ function hash(p) { return crypto.createHash('sha256').update('gw:' + p).digest('
 // lekin asli mail nahi jata.
 const httpsMail = require('https');
 const MAIL_CONFIGURED = !!(process.env.RESEND_API_KEY || process.env.BREVO_API_KEY || process.env.SMTP_URL);
-function mailApi(host, path2, headers, payload) {
+// v3.8: mailApi ab pura URL leta hai (http/https dono — local test stub ke
+// liye bhi kaam karta hai). Env se URL badla ja sakta hai (BREVO_API_URL /
+// RESEND_API_URL / FAST2SMS_API_URL), default asal service ke URL hain.
+function mailApi(urlStr, headers, payload) {
   return new Promise(resolve => {
+    let u; try { u = new URL(urlStr); } catch (e) { return resolve(false); }
+    const lib = u.protocol === 'http:' ? require('http') : httpsMail;
     const data = JSON.stringify(payload);
-    const r = httpsMail.request({ host, path: path2, method: 'POST',
+    const r = lib.request({ host: u.hostname, port: u.port || (u.protocol === 'http:' ? 80 : 443), path: u.pathname + u.search, method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data), ...headers } },
       resp => { let d = ''; resp.on('data', c => d += c); resp.on('end', () => resolve(resp.statusCode >= 200 && resp.statusCode < 300)); });
     r.on('error', () => resolve(false));
@@ -681,18 +898,23 @@ function smtpSend(urlStr, from, to, subject, text) {
     setTimeout(() => { try { sock.destroy(); } catch (e) {} resolve(false); }, 15000);
   });
 }
-async function sendMail(to, subject, text) {
+async function sendMail(to, subject, text, html) {
   try {
-    if (process.env.RESEND_API_KEY) {
-      return await mailApi('api.resend.com', '/emails',
-        { Authorization: 'Bearer ' + process.env.RESEND_API_KEY },
-        { from: process.env.MAIL_FROM || 'GramWasi <onboarding@resend.dev>', to: [to], subject, text });
-    }
+    // v3.8: Brevo pehla rasta (roz 300 free), fir Resend, fir SMTP.
     if (process.env.BREVO_API_KEY) {
-      return await mailApi('api.brevo.com', '/v3/smtp/email',
-        { 'api-key': process.env.BREVO_API_KEY },
-        { sender: { name: 'GramWasi', email: process.env.MAIL_FROM_EMAIL || 'no-reply@gramwasi.app' },
-          to: [{ email: to }], subject, textContent: text });
+      const fromRaw = process.env.MAIL_FROM || '';
+      const senderName = fromRaw ? fromRaw.replace(/<[^>]*>/g, '').trim() || 'GramWasi' : 'GramWasi';
+      const payload = { sender: { name: senderName, email: process.env.MAIL_FROM_EMAIL || 'no-reply@gramwasi.app' },
+        to: [{ email: to }], subject, textContent: text };
+      if (html) payload.htmlContent = html;
+      return await mailApi(process.env.BREVO_API_URL || 'https://api.brevo.com/v3/smtp/email',
+        { 'api-key': process.env.BREVO_API_KEY }, payload);
+    }
+    if (process.env.RESEND_API_KEY) {
+      const payload = { from: process.env.MAIL_FROM || 'GramWasi <onboarding@resend.dev>', to: [to], subject, text };
+      if (html) payload.html = html;
+      return await mailApi(process.env.RESEND_API_URL || 'https://api.resend.com/emails',
+        { Authorization: 'Bearer ' + process.env.RESEND_API_KEY }, payload);
     }
     if (process.env.SMTP_URL) {
       const from = decodeURIComponent(new URL(process.env.SMTP_URL).username);
@@ -705,9 +927,12 @@ function avatarOut(u) {
   // Avatar DB me data-URL (badi base64 photo) hai — API me seedha bhejne se
   // /api/users 60KB+ ho jata tha aur slow net par response kat jata tha
   // (profile par 0/0/0 ki asal jad). Ab sirf ek halki URL jati hai.
+  // v3.8 FIX (photo dusro ko nahi dikhta tha): URL me avatarVer (photo
+  // badalne ka samay) joda hai — photo badalte hi URL badal jati hai, isliye
+  // dusre phone ki purani cached photo kabhi nahi dikhegi.
   const av = u && u.avatar;
   if (av && av.indexOf('data:') === 0 && process.env.SUPABASE_URL) {
-    return process.env.SUPABASE_URL.replace(/\/+$/, '') + '/functions/v1/api/avatar?u=' + encodeURIComponent(u.username);
+    return process.env.SUPABASE_URL.replace(/\/+$/, '') + '/functions/v1/api/avatar?u=' + encodeURIComponent(u.username) + '&v=' + (u.avatarVer || u.createdAt || 0);
   }
   return av || '';
 }
@@ -720,6 +945,7 @@ function pub(u) {
     lastSeen: typeof u.lastSeen === 'number' ? u.lastSeen : 0,
     crownUntil: typeof u.crownUntil === 'number' ? u.crownUntil : 0,
     testTickUntil: typeof u.testTickUntil === 'number' ? u.testTickUntil : 0,
+    liveTick: (u.liveTick && typeof u.liveTick === 'object' && u.liveTick.until > Date.now()) ? { tier: u.liveTick.tier, until: u.liveTick.until, liveId: u.liveTick.liveId || '' } : null,
     note: (u.note && (Date.now() - (u.noteAt || 0)) < 24 * 3600 * 1000) ? u.note : '',
     noteAt: typeof u.noteAt === 'number' ? u.noteAt : 0,
     ownerPower: isOwnerUser(u),
@@ -791,7 +1017,7 @@ function send(res, code, obj) {
   let body = JSON.stringify(obj);
   const headers = { 'Content-Type': 'application/json',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type, x-admin-key',
+    'Access-Control-Allow-Headers': 'Content-Type, x-admin-key, x-admin-token',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' };
   // Bade jawab (posts/users) gzip me — slow net par stream katne se bachav.
   if (body.length > 4096 && res._ae && String(res._ae).indexOf('gzip') >= 0) {
@@ -948,9 +1174,15 @@ async function handleRequest(req, res) {
       const mm = av.match(/^data:([^;,]+)?(;base64)?,(.*)$/s);
       if (!mm) { send(res, 404, { error: 'avatar kharab hai' }); return; }
       const buf = mm[2] ? Buffer.from(mm[3], 'base64') : Buffer.from(decodeURIComponent(mm[3]));
-      res.writeHead(200, { 'Content-Type': mm[1] || 'image/jpeg', 'Content-Length': buf.length, 'Cache-Control': 'public, max-age=3600' });
+      // v= wali URL photo badalte hi badal jati hai — lambi cache safe hai.
+      // Bina v wali purani URL par chhoti cache, taaki naya photo jaldi dikhe.
+      const cc = url.searchParams.get('v') ? 'public, max-age=31536000, immutable' : 'public, max-age=60';
+      res.writeHead(200, { 'Content-Type': mm[1] || 'image/jpeg', 'Content-Length': buf.length, 'Cache-Control': cc });
       res.end(buf); return;
     }
+    // Apni hi avatar URL save ho gayi ho (purana client bug) to redirect
+    // loop rokne ke liye fallback photo do.
+    if (av.indexOf('/api/avatar') >= 0) { res.writeHead(302, { Location: 'https://picsum.photos/seed/' + encodeURIComponent(un) + '/200/200' }); res.end(); return; }
     res.writeHead(302, { Location: av }); res.end(); return;
   }
   if (p === '/api/media' && req.method === 'GET') {
@@ -1000,7 +1232,7 @@ async function handleRequest(req, res) {
   if (p === '/api/telegram/discover' && req.method === 'GET') {
     // Bot ko channel me add karke channel me ek message bhejo, fir ye kholo —
     // chat id dikh jayegi jo TELEGRAM_CHAT_ID me dalni hai. (Admin only)
-    if (req.headers['x-admin-key'] !== ADMIN_KEY) { send(res, 401, { error: 'admin key chahiye' }); return; }
+    if (req.headers['x-admin-key'] !== ADMIN_KEY && !adminTokenValid(req.headers['x-admin-token'])) { send(res, 401, { error: 'admin key chahiye' }); return; }
     if (!TG_TOKEN) { send(res, 200, { telegramStorage: false, note: 'TELEGRAM_BOT_TOKEN set nahi hai' }); return; }
     const j = await new Promise(resolve => {
       const r = https.request({ host: 'api.telegram.org', path: '/bot' + TG_TOKEN + '/getUpdates', method: 'GET' },
@@ -1019,7 +1251,7 @@ async function handleRequest(req, res) {
   // Har POST handler se pehle DB fresh kar lo (upar refreshBeforeMutation
   // dekho) — mutation kabhi purane snapshot par nahi chalna chahiye.
   if (req.method === 'POST') await refreshBeforeMutation();
-  const isAdmin = req.headers['x-admin-key'] === ADMIN_KEY;
+  const isAdmin = req.headers['x-admin-key'] === ADMIN_KEY || adminTokenValid(req.headers['x-admin-token']);
 
   try {
     if (p === '/api/signup' && req.method === 'POST') {
@@ -1037,7 +1269,7 @@ async function handleRequest(req, res) {
       const heldPend = db.pending[username];
       if (heldPend && heldPend.email !== email) return send(res, 409, { error: 'username pehle se liya gaya hai, dusra chuno' });
       if (db.users.some(x => x.email === email)) return send(res, 409, { error: 'is email se pehle hi account hai' });
-      const code = String(Math.floor(100000 + Math.random() * 900000));
+      const code = String(Math.floor(1000 + Math.random() * 9000));
       db.pending = db.pending || {};
       db.pending[username] = { username, name: body.name || username, email,
         passwordHash: hash(body.password), code, codeAt: Date.now() };
@@ -1054,7 +1286,7 @@ async function handleRequest(req, res) {
       db.pending = db.pending || {};
       const pend = db.pending[username];
       if (!pend) return send(res, 404, { error: 'pending signup nahi mila, pehle signup karo' });
-      pend.code = String(Math.floor(100000 + Math.random() * 900000));
+      pend.code = String(Math.floor(1000 + Math.random() * 9000));
       pend.codeAt = Date.now(); await saveDb();
       const sent = await sendMail(pend.email, 'GramWasi verification code',
         'Tumhara naya GramWasi verification code hai: ' + pend.code + '\nYe code 15 minute tak valid hai.');
@@ -1090,7 +1322,7 @@ async function handleRequest(req, res) {
         emailVerified: true,
         avatar: 'https://picsum.photos/seed/' + username + '/150/150',
         passwordHash: pend.passwordHash, verified: false, blocked: false,
-        followers: [], following: [], acceptedChats: [], blockedUsers: [], chatCleared: {}, lastSeen: 0, note: '', noteAt: 0, createdAt: Date.now() };
+        followers: [], following: [], acceptedChats: [], blockedUsers: [], chatCleared: {}, lastSeen: 0, note: '', noteAt: 0, createdAt: Date.now(), avatarVer: Date.now() };
       db.users.push(u);
       delete db.pending[username];
       await saveDb();
@@ -1117,17 +1349,24 @@ async function handleRequest(req, res) {
         blockedUsers: Array.isArray(u.blockedUsers) ? u.blockedUsers : [],
         note: typeof u.note === 'string' ? u.note : '', noteAt: typeof u.noteAt === 'number' ? u.noteAt : 0 });
     }
-    // ===== v3.7: Number + OTP login (Telegram bot) =====
+    // ===== v3.7/v3.8: Number + OTP login (SMS-ready, Telegram dusra) =====
     if (p === '/api/otp/send' && req.method === 'POST') {
       const phone = normPhone(body.phone);
       if (!phone) return send(res, 400, { error: 'sahi 10 digit wala mobile number dalo' });
+      if (!otpRateOk(phone)) return send(res, 429, { error: 'bahut baar OTP manga liya — thoda ruk kar try karo' });
+      // v3.8: SMS key ho to pehle SMS (4 ank ka OTP seedha msg me)
+      if (process.env.FAST2SMS_API_KEY) {
+        const smsCode = makeOtp(phone);
+        await saveDb();
+        if (await sendSmsOtp(phone, smsCode)) return send(res, 200, { ok: true, linked: true, via: 'sms' });
+        // SMS fail — neeche Telegram fallback chalega (naya OTP banega)
+      }
       await maybeImportTgPhotos(true); // link abhi-abhi hua ho to turant pakdo
       db.tgPhones = db.tgPhones || {};
       const chatId = db.tgPhones[phone];
       if (chatId) {
-        if (!otpRateOk(phone)) return send(res, 429, { error: 'bahut baar OTP manga liya — 10 minute baad try karo' });
         const code = await sendOtpToChat(phone, chatId);
-        const out = { ok: true, linked: true };
+        const out = { ok: true, linked: true, via: 'telegram' };
         if (!TG_ON) out.devCode = code; // sirf local/demo mode (bot na ho tab)
         return send(res, 200, out);
       }
@@ -1153,22 +1392,10 @@ async function handleRequest(req, res) {
     if (p === '/api/otp/verify' && req.method === 'POST') {
       const phone = normPhone(body.phone);
       const code = String(body.otp || '').trim();
-      if (!phone || !/^\d{6}$/.test(code)) return send(res, 400, { error: '6-digit OTP dalo' });
-      const o = (db.otps || {})[phone];
-      if (!o || !o.hash) return send(res, 400, { error: 'OTP nahi mila — pehle OTP mangao' });
-      // OTP khatam hone par record delete nahi karte — rate-limit count
-      // (10 min me max 3) bana rehna chahiye, warna spam rok nahi lagegi.
-      const killOtp = () => { db.otps[phone] = { hash: '', exp: 0, tries: 0, sentAt: o.sentAt || 0, count: o.count || 0, winStart: o.winStart || 0 }; };
-      if (Date.now() > (o.exp || 0)) { killOtp(); await saveDb(); return send(res, 400, { error: 'OTP expire ho gaya — naya mangao' }); }
-      if ((o.tries || 0) >= 3) { killOtp(); await saveDb(); return send(res, 400, { error: 'OTP band ho gaya — naya mangao' }); }
-      if (otpHash(phone, code) !== o.hash) {
-        o.tries = (o.tries || 0) + 1;
-        const left = 3 - o.tries;
-        if (left <= 0) { killOtp(); await saveDb(); return send(res, 400, { error: 'OTP band ho gaya — naya mangao' }); }
-        await saveDb();
-        return send(res, 400, { error: 'galat OTP — ' + left + ' mauka bacha hai' });
-      }
-      killOtp();
+      if (!phone || !/^\d{4}$/.test(code)) return send(res, 400, { error: '4-digit OTP dalo' });
+      db.otps = db.otps || {};
+      const vr = verifyOtpRec(db.otps, phone, code, otpHash);
+      if (!vr.ok) { await saveDb(); return send(res, 400, { error: vr.error }); }
       const existing = db.users.find(x => x.phone === phone);
       if (existing) {
         if (existing.blocked) { await saveDb(); return send(res, 403, { error: 'account blocked hai' }); }
@@ -1182,13 +1409,46 @@ async function handleRequest(req, res) {
       await saveDb();
       return send(res, 200, { ok: true, newUser: true, phoneToken: token });
     }
+    // ===== v3.8: Email OTP login (pehla rasta) =====
+    if (p === '/api/otp/email/send' && req.method === 'POST') {
+      const email = String(body.email || '').toLowerCase().trim();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return send(res, 400, { error: 'sahi email dalo (jaise naam@gmail.com)' });
+      if (!MAIL_CONFIGURED) return send(res, 200, { ok: false, error: 'email_service_off' });
+      if (!emailOtpRateOk(email)) return send(res, 429, { error: 'bahut baar OTP manga liya — thoda ruk kar try karo' });
+      const code = makeEmailOtp(email);
+      await saveDb();
+      const sent = await sendOtpEmail(email, code);
+      if (!sent) return send(res, 502, { error: 'email nahi gaya — phir try karo, ya number wala rasta use karo' });
+      return send(res, 200, { ok: true, via: 'email' }); // OTP response me kabhi nahi jata
+    }
+    if (p === '/api/otp/email/verify' && req.method === 'POST') {
+      const email = String(body.email || '').toLowerCase().trim();
+      const code = String(body.otp || '').trim();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || !/^\d{4}$/.test(code)) return send(res, 400, { error: 'email aur 4-digit OTP dalo' });
+      db.otpsEmail = db.otpsEmail || {};
+      const vr = verifyOtpRec(db.otpsEmail, email, code, emailOtpHash);
+      if (!vr.ok) { await saveDb(); return send(res, 400, { error: vr.error }); }
+      const existing = db.users.find(x => x.email === email);
+      if (existing) {
+        if (existing.blocked) { await saveDb(); return send(res, 403, { error: 'account blocked hai' }); }
+        existing.emailVerified = true; // OTP ne email ka saboot de diya
+        existing.lastLoginAt = Date.now(); await saveDb();
+        return send(res, 200, loginResponse(existing));
+      }
+      db.emailTokens = db.emailTokens || {};
+      const token = crypto.randomBytes(16).toString('hex');
+      db.emailTokens[token] = { email, exp: Date.now() + 10 * 60 * 1000 };
+      await saveDb();
+      return send(res, 200, { ok: true, newUser: true, emailToken: token });
+    }
     if (p === '/api/otp/profile' && req.method === 'POST') {
-      const token = String(body.phoneToken || '');
-      const rec = (db.phoneTokens || {})[token];
+      const token = String(body.phoneToken || body.emailToken || '');
+      const rec = (db.phoneTokens || {})[token] || (db.emailTokens || {})[token];
       if (!rec || Date.now() > (rec.exp || 0)) return send(res, 400, { error: 'session expire ho gaya — dobara OTP se login karo' });
       const name = String(body.name || '').trim().replace(/\s+/g, ' ').slice(0, 30);
       if (name.length < 2) return send(res, 400, { error: 'apna naam likho (kam se kam 2 akshar)' });
-      if (db.users.some(x => x.phone === rec.phone)) return send(res, 409, { error: 'is number se pehle hi profile hai — OTP se login karo' });
+      if (rec.phone && db.users.some(x => x.phone === rec.phone)) return send(res, 409, { error: 'is number se pehle hi profile hai — OTP se login karo' });
+      if (rec.email && db.users.some(x => x.email === rec.email)) return send(res, 409, { error: 'is email se pehle hi profile hai — OTP se login karo' });
       // Username: naam ka slug + 4 digit, unique
       let slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 16);
       if (slug.length < 2) slug = 'student';
@@ -1198,13 +1458,14 @@ async function handleRequest(req, res) {
         if (!byName(cand)) username = cand;
       }
       if (!username) return send(res, 500, { error: 'username nahi ban paya — dobara try karo' });
-      const u = { id: db.seq++, username, name, bio: '', email: '', emailVerified: false,
-        phone: rec.phone, avatar: initialAvatar(name),
+      const u = { id: db.seq++, username, name, bio: '', email: rec.email || '', emailVerified: !!rec.email,
+        phone: rec.phone || '', avatar: initialAvatar(name),
         passwordHash: hash('otp-' + crypto.randomBytes(8).toString('hex')),
         verified: false, blocked: false,
-        followers: [], following: [], acceptedChats: [], blockedUsers: [], chatCleared: {}, lastSeen: 0, note: '', noteAt: 0, createdAt: Date.now(), lastLoginAt: Date.now() };
+        followers: [], following: [], acceptedChats: [], blockedUsers: [], chatCleared: {}, lastSeen: 0, note: '', noteAt: 0, createdAt: Date.now(), avatarVer: Date.now(), lastLoginAt: Date.now() };
       db.users.push(u);
-      delete db.phoneTokens[token];
+      if (db.phoneTokens) delete db.phoneTokens[token];
+      if (db.emailTokens) delete db.emailTokens[token];
       await saveDb();
       const out = loginResponse(u); out.created = true;
       return send(res, 201, out);
@@ -1215,6 +1476,45 @@ async function handleRequest(req, res) {
       if (!test) return send(res, 400, { error: 'test chahiye' });
       const lb = leaderboardFor(test, limit);
       return send(res, 200, { ok: true, test, top: lb.top, totalStudents: lb.totalStudents });
+    }
+    // ---- v3.8: Scheduled Live Test (prize wala) ----
+    if (p === '/api/live-test/current' && req.method === 'GET') {
+      const username = String(url.searchParams.get('username') || '').slice(0, 60);
+      return send(res, 200, livePublic(url.searchParams.get('class') || url.searchParams.get('cls') || 'deled', username));
+    }
+    if (p === '/api/live-test/submit' && req.method === 'POST') {
+      const u = byName(body.username);
+      if (!u) return send(res, 404, { error: 'Pehle login karo, fir test do' });
+      const t = (db.liveTests || []).find(x => String(x.id) === String(body.liveId));
+      if (!t) return send(res, 404, { error: 'Live Test nahi mila' });
+      const now = Date.now();
+      if (now < t.startsAt) return send(res, 400, { error: 'Live Test abhi shuru nahi hua' });
+      if (now > t.endsAt) return send(res, 400, { error: 'Live Test khatam ho gaya — ab submit nahi hoga' });
+      if (!db.liveResults || typeof db.liveResults !== 'object') db.liveResults = {};
+      if (!db.liveResults[t.id]) db.liveResults[t.id] = {};
+      if (db.liveResults[t.id][u.username]) {
+        const rows0 = liveRankList(t.id);
+        const me0 = rows0.find(r => r.username === u.username);
+        return send(res, 409, { error: 'Tum ye Live Test de chuke ho — ek hi attempt milta hai', already: true,
+          score: me0.score, total: me0.total, rank: me0.rank, totalStudents: rows0.length, prize: prizeForRank(t.prizes, me0.rank) });
+      }
+      const rawAns = Array.isArray(body.answers) ? body.answers : [];
+      const answers = t.questions.map((q, i) => { const v = Number(rawAns[i]); return (Number.isInteger(v) && v >= 0 && v <= 3) ? v : -1; });
+      let score = 0;
+      t.questions.forEach((q, i) => { if (answers[i] === q.ans) score++; });
+      db.liveResults[t.id][u.username] = { score, total: t.questions.length, at: now, answers };
+      const rows = applyLiveTicks(t.id);
+      const me = rows.find(r => r.username === u.username);
+      const top3rows = rows.slice(0, 3);
+      if (!Array.isArray(db.testResults)) db.testResults = [];
+      db.testResults.push({ username: u.username, test: t.title, score, total: t.questions.length, pct: t.questions.length ? Math.round(score * 100 / t.questions.length) : 0, rank: me.rank, at: now });
+      if (db.testResults.length > 3000) db.testResults = db.testResults.slice(-3000);
+      await saveDb();
+      return send(res, 200, { ok: true, score, total: t.questions.length, rank: me.rank, totalStudents: rows.length,
+        prize: prizeForRank(t.prizes, me.rank), tier: liveTickTierFor(me),
+        liveTick: (u.liveTick && u.liveTick.until > Date.now()) ? { tier: u.liveTick.tier, until: u.liveTick.until } : null,
+        top3: top3rows.map(r => ({ rank: r.rank, username: r.username, name: r.name, score: r.score, total: r.total, prize: prizeForRank(t.prizes, r.rank), tier: liveTickTierFor(r) })),
+        review: liveReviewFor(t, answers) });
     }
     if (p === '/api/users' && req.method === 'GET') {
       return send(res, 200, { users: db.users.filter(u => !u.blocked).map(pub) });
@@ -1233,7 +1533,14 @@ async function handleRequest(req, res) {
       }
       if (body.name !== undefined) u.name = String(body.name);
       if (body.bio !== undefined) u.bio = String(body.bio);
-      if (body.avatar !== undefined) u.avatar = body.avatar;
+      if (body.avatar !== undefined) {
+        // v3.8 FIX: apni hi /api/avatar URL ko avatar bana kar save mat karo
+        // (purane client se ye aa sakta tha — usse photo redirect-loop me
+        // toot jata tha). Sirf data-URL ya bahari photo URL hi save ho.
+        if (String(body.avatar).indexOf('/api/avatar') < 0) {
+          if (u.avatar !== body.avatar) { u.avatar = body.avatar; u.avatarVer = Date.now(); }
+        }
+      }
       await saveDb();
       return send(res, 200, { ok: true, user: pub(u) });
     }
@@ -1782,9 +2089,9 @@ async function handleRequest(req, res) {
     }
     if (p === '/api/app-version' && req.method === 'GET') {
       // Force update: app is endpoint se latest/min version check karta hai.
-      return send(res, 200, { ok: true, latest: 54, min: 44,
+      return send(res, 200, { ok: true, latest: 55, min: 44,
         apkUrl: 'https://raw.githubusercontent.com/sagargramwasi/gramwasi-server/main/GramWasi.apk',
-        notes: 'Version 3.7 — Number + OTP login, naam select karke profile, 1000 baccho ke liye leaderboard rank.' });
+        notes: 'Version 3.8 — Email OTP login (4 ank), Telegram dusra rasta.' });
     }
     if (p === '/api/account/delete' && req.method === 'POST') {
       // Play Store policy: user apna account + data khud delete kar sake.
@@ -1911,6 +2218,61 @@ async function handleRequest(req, res) {
       return send(res, 200, { ok: true, rank: rk.rank, totalStudents: rk.totalStudents, top3: rk.top3, blueTickUntil: u.testTickUntil || 0 });
     }
     // Admin endpoints
+    // ===== Admin Panel login endpoints (guard se pehle) =====
+    if (p === '/api/admin/auth-status' && req.method === 'GET') {
+      return send(res, 200, { ok: true, hasPassword: !!db.adminPassHash, tokenValid: adminTokenValid(req.headers['x-admin-token']) });
+    }
+    if (p === '/api/admin/login' && req.method === 'POST') {
+      const id = String(body.id || '').trim().toLowerCase();
+      const pw = String(body.password || '');
+      if (!db.adminPassHash) return send(res, 400, { ok: false, error: 'password_set_nahi', needSet: true });
+      const fails = db.adminLoginFails || { count: 0, until: 0 };
+      if (fails.until > Date.now()) return send(res, 429, { ok: false, error: 'Bahut galat koshish — 10 minute baad try karo' });
+      if (id !== ADMIN_ID || !checkAdminPassword(pw)) {
+        fails.count = (fails.count || 0) + 1;
+        if (fails.count >= 5) { fails.until = Date.now() + 10 * 60 * 1000; fails.count = 0; }
+        db.adminLoginFails = fails; await saveDb();
+        return send(res, 401, { ok: false, error: 'Galat Admin ID ya password' });
+      }
+      db.adminLoginFails = { count: 0, until: 0 };
+      const token = issueAdminToken();
+      await saveDb();
+      return send(res, 200, { ok: true, token, id: ADMIN_ID });
+    }
+    if (p === '/api/admin/set-password' && req.method === 'POST') {
+      // Suraksha: setup sirf sahi ADMIN_KEY ke saath, aur password set hote hi
+      // ye rasta hamesha ke liye band (sirf change-password chalega).
+      if (db.adminPassHash) return send(res, 403, { ok: false, error: 'Admin password pehle se set hai — setup band hai, login karo' });
+      if (req.headers['x-admin-key'] !== ADMIN_KEY) return send(res, 403, { ok: false, error: 'Setup Key galat hai' });
+      const id = String(body.id || '').trim().toLowerCase();
+      const pw = String(body.password || '');
+      if (id !== ADMIN_ID) return send(res, 401, { ok: false, error: 'Galat Admin ID' });
+      if (pw.length < 6) return send(res, 400, { ok: false, error: 'Password kam se kam 6 akshar ka rakho' });
+      setAdminPassword(pw);
+      db.adminLoginFails = { count: 0, until: 0 };
+      const token = issueAdminToken();
+      await saveDb();
+      return send(res, 200, { ok: true, token, id: ADMIN_ID });
+    }
+    if (p === '/api/admin/change-password' && req.method === 'POST') {
+      const tok = body.token || req.headers['x-admin-token'];
+      if (!adminTokenValid(tok) && req.headers['x-admin-key'] !== ADMIN_KEY) return send(res, 401, { ok: false, error: 'Pehle login karo' });
+      if (!checkAdminPassword(body.oldPassword)) return send(res, 401, { ok: false, error: 'Purana password galat hai' });
+      const npw = String(body.newPassword || '');
+      if (npw.length < 6) return send(res, 400, { ok: false, error: 'Naya password kam se kam 6 akshar ka rakho' });
+      setAdminPassword(npw);
+      // current token rakho, baaki sab band
+      const keep = {};
+      if (tok && db.adminTokens && db.adminTokens[tok]) keep[tok] = db.adminTokens[tok];
+      db.adminTokens = keep;
+      await saveDb();
+      return send(res, 200, { ok: true });
+    }
+    if (p === '/api/admin/logout' && req.method === 'POST') {
+      const tok = body.token || req.headers['x-admin-token'];
+      if (tok && db.adminTokens) { delete db.adminTokens[tok]; await saveDb(); }
+      return send(res, 200, { ok: true });
+    }
     if (p.startsWith('/api/admin/')) {
       if (!isAdmin) return send(res, 401, { error: 'admin key chahiye' });
       if (p === '/api/admin/stats' && req.method === 'GET') {
@@ -1991,7 +2353,39 @@ async function handleRequest(req, res) {
         return send(res, 200, { ok: true,
           results: (db.testResults || []).slice().reverse().slice(0, 500),
           tests: Object.keys(db.testBest || {}),
-          ticks: db.users.map(u => ({ username: u.username, name: u.name || u.username, phone: u.phone || '', testTickUntil: typeof u.testTickUntil === 'number' ? u.testTickUntil : 0 })) });
+          ticks: db.users.map(u => ({ username: u.username, name: u.name || u.username, phone: u.phone || '', email: u.email || '', testTickUntil: typeof u.testTickUntil === 'number' ? u.testTickUntil : 0 })) });
+      }
+      if (p === '/api/admin/live-test/create' && req.method === 'POST') {
+        const questions = normalizeLiveQuestions(body.questions);
+        const startsAt = Number(body.startsAt), endsAt = Number(body.endsAt);
+        if (!Number.isFinite(startsAt) || !Number.isFinite(endsAt) || endsAt <= startsAt) return send(res, 400, { error: 'Shuru aur khatam ka time sahi dalo (khatam, shuru ke baad hona chahiye)' });
+        if (!questions.length) return send(res, 400, { error: 'Kam se kam 1 sahi sawal chahiye (4 option + sahi jawab)' });
+        if (!Array.isArray(db.liveTests)) db.liveTests = [];
+        const t = { id: 'lt' + (++db.seq), classKey: liveClsOf(body.classKey || body.cls),
+          title: (typeof body.title === 'string' && body.title.trim()) ? body.title.trim().slice(0, 80) : 'Live Test',
+          prizes: normalizePrizes(body.prizes || { first: body.prize1, second: body.prize2, third: body.prize3 }),
+          startsAt, endsAt, questions, createdAt: Date.now() };
+        db.liveTests.push(t);
+        await saveDb();
+        return send(res, 201, { ok: true, liveTest: { id: t.id, classKey: t.classKey, title: t.title, prizes: t.prizes, startsAt: t.startsAt, endsAt: t.endsAt, questionCount: t.questions.length } });
+      }
+      if (p === '/api/admin/live-tests' && req.method === 'GET') {
+        const now = Date.now();
+        const tests = (db.liveTests || []).slice().sort((a, b) => b.startsAt - a.startsAt).map(t => ({
+          id: t.id, classKey: t.classKey, title: t.title, prizes: t.prizes, startsAt: t.startsAt, endsAt: t.endsAt,
+          state: liveStateOf(t, now), questionCount: t.questions.length, createdAt: t.createdAt,
+          rankers: liveRankList(t.id).map(r => { const u = byName(r.username); const tier = liveTickTierFor(r); return { rank: r.rank, username: r.username, name: r.name, phone: r.phone, email: r.email, score: r.score, total: r.total, pct: r.total ? Math.round(r.score * 100 / r.total) : 0, at: r.at, prize: prizeForRank(t.prizes, r.rank), tier, liveTick: (u && u.liveTick && u.liveTick.until > now) ? { tier: u.liveTick.tier, until: u.liveTick.until } : null, blueTick: !!(u && u.testTickUntil && u.testTickUntil > now) }; })
+        }));
+        return send(res, 200, { ok: true, tests });
+      }
+      if (p === '/api/admin/live-test/delete' && req.method === 'POST') {
+        const id = String(body.id || '');
+        const before = (db.liveTests || []).length;
+        db.liveTests = (db.liveTests || []).filter(t => String(t.id) !== id);
+        if (db.liveTests.length === before) return send(res, 404, { error: 'Live Test nahi mila' });
+        if (db.liveResults) delete db.liveResults[id];
+        await saveDb();
+        return send(res, 200, { ok: true });
       }
       if (p === '/api/admin/test-tick' && req.method === 'POST') {
         const u = byName(body.username);
@@ -2010,7 +2404,8 @@ async function handleRequest(req, res) {
 }
 
 const server = http.createServer(handleRequest);
-// ============================================================================
+
+
 // ===== Fetch adapter: Supabase Edge Function <-> Node-style handleRequest ====
 // ============================================================================
 // server.js ka res sirf do method use karta hai: writeHead(code, headers)
