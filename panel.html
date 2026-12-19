@@ -409,6 +409,24 @@ tr:last-child td{border-bottom:none}
           <button type="button" class="btn grey" id="bnClear">Banner hatao</button>
         </div>
       </div>
+      <div class="panel">
+        <h2>📂 PDF Folder (D.El.Ed.)</h2>
+        <div style="color:#737373;font-size:13px;margin-bottom:10px">App ke D.El.Ed. PDF Folder me dikhne wali PDF yahan se dalo. PDF ka naam likho, fir PDF file chuno (5MB tak) ya PDF ka https link dalo, fir "PDF jodo" dabao. PDF app me tap karte hi khulegi.</div>
+        <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:10px">
+          <input type="text" id="pdfTitle" placeholder="PDF ka naam (jaise: Hindi Vyakaran Notes)" style="padding:10px 12px;border:1px solid #dbdbdb;border-radius:10px;font-size:14px;box-sizing:border-box">
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+            <input type="file" id="pdfFile" accept="application/pdf,.pdf" style="font-size:14px">
+            <span id="pdfFileNote" style="color:#737373;font-size:13px"></span>
+          </div>
+          <input type="text" id="pdfUrl" placeholder="ya PDF ka link (https://…) dalo" style="padding:10px 12px;border:1px solid #dbdbdb;border-radius:10px;font-size:14px;box-sizing:border-box">
+        </div>
+        <div id="pdfNote" style="color:#737373;font-size:13px;margin-bottom:10px"></div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">
+          <button type="button" class="btn" id="pdfAdd">📕 PDF jodo</button>
+          <button type="button" class="btn grey" id="pdfRefresh">🔄 List refresh</button>
+        </div>
+        <div id="pdfListPanel" style="font-size:14px">List aa rahi hai…</div>
+      </div>
     </section>
   </main>
 </div>
@@ -610,7 +628,7 @@ navItems.forEach(function(btn){
    document.querySelectorAll(".view").forEach(function(v){v.classList.remove("active");});
    $("view-"+btn.getAttribute("data-view")).classList.add("active");
    if(btn.getAttribute("data-view")==="rankers"){renderRankers();renderPermTicks();}
-   if(btn.getAttribute("data-view")==="settings")bnLoadCurrent();
+   if(btn.getAttribute("data-view")==="settings"){bnLoadCurrent();pdfLoadList();}
    if(btn.getAttribute("data-view")==="live")renderLiveAdmin();
    if(adminServer())refreshData();
  });
@@ -1130,6 +1148,89 @@ if(bnClearBtn)bnClearBtn.addEventListener("click",function(){
    bnShowPreview("");bnPendingImage="";bnNote("Banner hat gaya — app ka purana banner dikhega");
  }).catch(function(){bnNote("Server se baat nahi hui",true);});
 });
+
+/* ===== v4.2: PDF Folder (D.El.Ed.) ===== */
+function pdfNote(msg,err){var n=$("pdfNote");if(n){n.textContent=msg||"";n.style.color=err?"#d63030":"#737373";}}
+function pdfFmtSize(b){b=Number(b)||0;if(!b)return "";if(b<1024)return b+" B";if(b<1048576)return Math.round(b/1024)+" KB";return (b/1048576).toFixed(1)+" MB";}
+function pdfLoadList(){
+ var el=$("pdfListPanel");if(!el)return;
+ var base=adminServer();
+ if(!base){el.textContent="Server set nahi hai";return;}
+ el.textContent="List aa rahi hai…";
+ fetch(base+"/api/pdfs").then(function(r){return r.json();}).then(function(j){
+  var pdfs=(j&&Array.isArray(j.pdfs))?j.pdfs:[];
+  if(!pdfs.length){el.innerHTML='<div style="color:#737373">📂 Abhi koi PDF nahi hai — upar se pehli PDF jodo.</div>';return;}
+  var h="";
+  pdfs.forEach(function(p){
+   var d=p.createdAt?new Date(p.createdAt):null;
+   var ds=d?(d.getDate()+"/"+(d.getMonth()+1)+"/"+d.getFullYear()):"";
+   var sz=pdfFmtSize(p.size);
+   var openUrl=p.url?p.url:(base+"/api/pdf-file?id="+encodeURIComponent(p.id));
+   h+='<div style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid #ececec;border-radius:12px;margin-bottom:8px">'
+     +'<span style="font-size:22px">📕</span>'
+     +'<div style="flex:1;min-width:0"><b>'+esc(p.title||"PDF")+'</b><div style="color:#737373;font-size:12.5px">'+(sz?sz+" · ":"")+(ds||"")+(p.url?" · link wali":" · file wali")+'</div></div>'
+     +'<a href="'+esc(openUrl)+'" target="_blank" rel="noopener" class="btn small" style="text-decoration:none">Kholo</a>'
+     +'<button type="button" class="btn small grey" data-pdfdel="'+esc(p.id)+'">Hatao</button>'
+     +'</div>';
+  });
+  el.innerHTML=h;
+  el.querySelectorAll("[data-pdfdel]").forEach(function(b){
+   b.addEventListener("click",function(){
+    if(!confirm("Ye PDF hata dein? App se bhi hat jayegi."))return;
+    adminCall("/api/admin/pdf/delete",{id:b.getAttribute("data-pdfdel")}).then(function(r){
+     return r.json().then(function(j){return {ok:r.ok,j:j};});
+    }).then(function(res){
+     if(!res.ok){pdfNote((res.j&&res.j.error)||"PDF hata nahi",true);return;}
+     pdfNote("✔ PDF hat gayi");
+     pdfLoadList();
+    }).catch(function(){pdfNote("Server se baat nahi hui",true);});
+   });
+  });
+ }).catch(function(){el.textContent="List nahi aayi — net check karo";});
+}
+var pdfFileEl=$("pdfFile");
+if(pdfFileEl)pdfFileEl.addEventListener("change",function(){
+ var f=pdfFileEl.files&&pdfFileEl.files[0];
+ var n=$("pdfFileNote");
+ if(!f){if(n)n.textContent="";return;}
+ if(n)n.textContent=f.name+" ("+pdfFmtSize(f.size)+")";
+ var t=$("pdfTitle");
+ if(t&&!t.value.trim())t.value=f.name.replace(/\.pdf$/i,"").replace(/[-_]+/g," ");
+});
+var pdfAddBtn=$("pdfAdd");
+if(pdfAddBtn)pdfAddBtn.addEventListener("click",function(){
+ var title=($("pdfTitle").value||"").trim();
+ if(!title){pdfNote("Pehle PDF ka naam likho",true);return;}
+ var link=($("pdfUrl").value||"").trim();
+ var f=pdfFileEl&&pdfFileEl.files&&pdfFileEl.files[0];
+ function doPost(payload){
+  pdfNote("PDF ja rahi hai… thoda ruko");
+  pdfAddBtn.disabled=true;
+  adminCall("/api/admin/pdf",payload).then(function(r){
+   return r.json().then(function(j){return {ok:r.ok,j:j};});
+  }).then(function(res){
+   pdfAddBtn.disabled=false;
+   if(!res.ok){pdfNote((res.j&&res.j.error)||"PDF jod nahi payi",true);return;}
+   pdfNote("✔ PDF jud gayi — app ke PDF Folder me dikhegi");
+   $("pdfTitle").value="";$("pdfUrl").value="";if(pdfFileEl)pdfFileEl.value="";var n=$("pdfFileNote");if(n)n.textContent="";
+   pdfLoadList();
+  }).catch(function(){pdfAddBtn.disabled=false;pdfNote("Server se baat nahi hui",true);});
+ }
+ if(f){
+  if(f.size>5*1024*1024){pdfNote("PDF 5MB se badi hai — chhoti PDF dalo ya link se dalo",true);return;}
+  var rd=new FileReader();
+  rd.onload=function(){doPost({title:title,filename:f.name,data:String(rd.result||"")});};
+  rd.onerror=function(){pdfNote("PDF file khul nahi payi",true);};
+  rd.readAsDataURL(f);
+ }else if(link){
+  if(!/^https:\/\//.test(link)){pdfNote("Link https:// se shuru hona chahiye",true);return;}
+  doPost({title:title,url:link});
+ }else{
+  pdfNote("PDF file chuno ya link dalo",true);
+ }
+});
+var pdfRefreshBtn=$("pdfRefresh");
+if(pdfRefreshBtn)pdfRefreshBtn.addEventListener("click",pdfLoadList);
 
 function renderAll(){renderDashboard();renderUsers();renderPosts();renderReports();renderRankers();}
 
