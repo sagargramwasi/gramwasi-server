@@ -243,7 +243,7 @@ function ensureWallpaperSeeds() {
   } catch (e) { console.warn('[wp15] seed fail:', (e && e.message) || e); }
 }
 function normalizeDb(d) {
-  const out = { users: [], posts: [], messages: [], stories: [], notifications: [], reports: [], signals: [], ytLikes: {}, testResults: [], testBest: {}, tgPhones: {}, otps: {}, otpsEmail: {}, pendingLinks: {}, phoneTokens: {}, emailTokens: {}, liveTests: [], liveResults: {}, seq: 1 };
+  const out = { users: [], posts: [], messages: [], stories: [], notifications: [], reports: [], signals: [], ytLikes: {}, testResults: [], testBest: {}, tgPhones: {}, otps: {}, otpsEmail: {}, pendingLinks: {}, phoneTokens: {}, emailTokens: {}, liveTests: [], liveResults: {}, pdfs: [], seq: 1 };
   if (d && typeof d === 'object') {
     if (Array.isArray(d.users)) out.users = d.users;
     if (Array.isArray(d.posts)) out.posts = d.posts;
@@ -278,6 +278,8 @@ function normalizeDb(d) {
     if (plainObj(d.adminLoginFails)) out.adminLoginFails = d.adminLoginFails;
     // v3.9: Admin panel se badalne wale class banners
     if (plainObj(d.banners)) out.banners = d.banners;
+    // v4.2: D.El.Ed. PDF Folder (admin panel se dali gayi PDF list)
+    if (Array.isArray(d.pdfs)) out.pdfs = d.pdfs.filter(x => x && typeof x === 'object' && x.id && x.title);
     if (d.ytLikes && typeof d.ytLikes === 'object' && !Array.isArray(d.ytLikes)) {
       for (const k of Object.keys(d.ytLikes)) {
         if (Array.isArray(d.ytLikes[k])) out.ytLikes[k] = d.ytLikes[k].filter(x => typeof x === 'string').slice(-50);
@@ -1065,7 +1067,7 @@ function send(res, code, obj) {
 function readBody(req) {
   return new Promise(resolve => {
     let d = '';
-    req.on('data', c => { d += c; if (d.length > 2e6) req.destroy(); });
+    req.on('data', c => { d += c; if (d.length > 9e6) req.destroy(); }); // v4.2: PDF upload (base64) ke liye bada cap
     req.on('end', () => { try { resolve(JSON.parse(d || '{}')); } catch (e) { resolve({}); } });
   });
 }
@@ -1153,6 +1155,38 @@ function tgUploadVoice(buffer, caption, ext, mime) {
   const doc = () => up('sendDocument', 'document', 'voice.' + ext, mime, j => j.result && j.result.document && j.result.document.file_id);
   if (ext === 'ogg') return up('sendVoice', 'voice', 'voice.ogg', 'audio/ogg', j => j.result && j.result.voice && j.result.voice.file_id).then(id => id || doc());
   return doc();
+}
+// v4.2: PDF Folder — PDF ko Telegram document storage me rakho, DB me sirf file_id.
+function tgUploadDocument(buffer, filename, caption) {
+  return new Promise(resolve => {
+    if (!TG_ON) return resolve(null);
+    const boundary = '----gw' + Date.now();
+    const head = Buffer.from('--' + boundary + '\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n' + TG_CHAT +
+      '\r\n--' + boundary + '\r\nContent-Disposition: form-data; name="caption"\r\n\r\n' + (caption || 'GramWasi PDF') +
+      '\r\n--' + boundary + '\r\nContent-Disposition: form-data; name="document"; filename="' + String(filename || 'file.pdf').replace(/"/g, '') + '"\r\nContent-Type: application/pdf\r\n\r\n');
+    const tail = Buffer.from('\r\n--' + boundary + '--\r\n');
+    const payload = Buffer.concat([head, buffer, tail]);
+    const r = https.request({ host: 'api.telegram.org', path: '/bot' + TG_TOKEN + '/sendDocument',
+      method: 'POST', headers: { 'Content-Type': 'multipart/form-data; boundary=' + boundary, 'Content-Length': payload.length } },
+      resp => { let d = ''; resp.on('data', c => d += c); resp.on('end', () => {
+        try { const j = JSON.parse(d); resolve((j.result && j.result.document && j.result.document.file_id) || null); }
+        catch (e) { resolve(null); } }); });
+    r.on('error', () => resolve(null));
+    r.write(payload); r.end();
+  });
+}
+function tgDownloadFile(fileId) {
+  return new Promise(resolve => {
+    if (!TG_ON || !fileId) return resolve(null);
+    tgCall('getFile', { file_id: fileId }).then(j => {
+      const fp = j && j.result && j.result.file_path;
+      if (!fp) return resolve(null);
+      const r = https.request({ host: 'api.telegram.org', path: '/file/bot' + TG_TOKEN + '/' + fp, method: 'GET' },
+        resp => { const chunks = []; resp.on('data', c => chunks.push(c)); resp.on('end', () => resolve(resp.statusCode === 200 ? Buffer.concat(chunks) : null)); });
+      r.on('error', () => resolve(null));
+      r.end();
+    }).catch(() => resolve(null));
+  });
 }
 async function tgStorePostImage(post) {
   if (!TG_ON || !post.image) return;
@@ -2240,9 +2274,34 @@ async function handleRequest(req, res) {
     }
     if (p === '/api/app-version' && req.method === 'GET') {
       // Force update: app is endpoint se latest/min version check karta hai.
-      return send(res, 200, { ok: true, latest: 58, min: 44,
+      return send(res, 200, { ok: true, latest: 59, min: 44,
         apkUrl: 'https://raw.githubusercontent.com/sagargramwasi/gramwasi-server/main/GramWasi.apk',
-        notes: 'Version 4.1 — Update wala message ab bar-bar nahi aayega.' });
+        notes: 'Version 4.2 — D.El.Ed. me Chapter-wise Test aur PDF Folder aa gaya.' });
+    }
+    // v4.2: D.El.Ed. PDF Folder — public list (admin panel se dali gayi PDF)
+    if (p === '/api/pdfs' && req.method === 'GET') {
+      const list = (db.pdfs || []).map(x => ({
+        id: String(x.id), title: x.title || 'PDF',
+        url: x.url ? String(x.url) : '',
+        file: !x.url,
+        size: x.size || 0,
+        createdAt: x.createdAt || 0
+      })).sort((a, b) => b.createdAt - a.createdAt);
+      return send(res, 200, { ok: true, pdfs: list });
+    }
+    if (p === '/api/pdf-file' && req.method === 'GET') {
+      const id = String(url.searchParams.get('id') || '');
+      const pdf = (db.pdfs || []).find(x => String(x.id) === id);
+      if (!pdf) return send(res, 404, { error: 'PDF nahi mili' });
+      if (pdf.url) { res.writeHead(302, { Location: String(pdf.url) }); res.end(); return; }
+      let buf = null;
+      if (pdf.tgFileId) buf = await tgDownloadFile(pdf.tgFileId);
+      if (!buf && pdf.data) { try { buf = Buffer.from(String(pdf.data), 'base64'); } catch (e) { buf = null; } }
+      if (!buf || !buf.length) return send(res, 404, { error: 'PDF file nahi mili' });
+      const fname = (String(pdf.title || 'gramwasi').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') || 'gramwasi') + '.pdf';
+      res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': buf.length, 'Content-Disposition': 'inline; filename="' + fname + '"', 'Access-Control-Allow-Origin': '*' });
+      res.end(buf);
+      return;
     }
     if (p === '/api/banner' && req.method === 'GET') {
       // v3.9: Admin panel se set kiya class banner. Na ho to khali — app local banner dikhata hai.
@@ -2585,6 +2644,43 @@ async function handleRequest(req, res) {
         if (db.banners) delete db.banners[cls];
         await saveDb();
         return send(res, 200, { ok: true, classKey: cls });
+      }
+      // v4.2: PDF Folder — admin PDF jodo (file upload ya https link), hatao
+      if (p === '/api/admin/pdf' && req.method === 'POST') {
+        const title = String(body.title || '').trim().slice(0, 120);
+        if (!title) return send(res, 400, { error: 'PDF ka naam (title) chahiye' });
+        if (!Array.isArray(db.pdfs)) db.pdfs = [];
+        const rec = { id: String(db.seq++), title, createdAt: Date.now(), size: 0 };
+        const link = String(body.url || '').trim();
+        const data = String(body.data || '');
+        if (link) {
+          if (!/^https:\/\//.test(link)) return send(res, 400, { error: 'link https:// se shuru hona chahiye' });
+          rec.url = link;
+        } else if (data) {
+          const b64 = data.indexOf(',') >= 0 ? data.split(',')[1] : data;
+          let buf = null;
+          try { buf = Buffer.from(b64, 'base64'); } catch (e) { buf = null; }
+          if (!buf || buf.length < 5 || buf.slice(0, 4).toString() !== '%PDF') return send(res, 400, { error: 'ye PDF file nahi lagti — sahi PDF chuno' });
+          if (buf.length > 5 * 1024 * 1024) return send(res, 400, { error: 'PDF 5MB se badi hai — chhoti PDF dalo ya link se dalo' });
+          rec.size = buf.length;
+          const fid = await tgUploadDocument(buf, String(body.filename || (title + '.pdf')), '📂 GramWasi PDF: ' + title);
+          if (fid) rec.tgFileId = fid;
+          else if (buf.length <= 1400000) rec.data = b64;
+          else return send(res, 400, { error: 'PDF save nahi ho payi — chhoti PDF (1.4MB tak) try karo ya link se dalo' });
+        } else {
+          return send(res, 400, { error: 'PDF file chuno ya https link dalo' });
+        }
+        db.pdfs.push(rec);
+        await saveDb();
+        return send(res, 200, { ok: true, id: rec.id, title: rec.title });
+      }
+      if (p === '/api/admin/pdf/delete' && req.method === 'POST') {
+        const id = String(body.id || '');
+        const before = (db.pdfs || []).length;
+        db.pdfs = (db.pdfs || []).filter(x => String(x.id) !== id);
+        if (db.pdfs.length === before) return send(res, 404, { error: 'PDF nahi mili' });
+        await saveDb();
+        return send(res, 200, { ok: true });
       }
     }
     send(res, 404, { error: 'route nahi mila' });
