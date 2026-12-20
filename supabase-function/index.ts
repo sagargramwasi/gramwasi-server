@@ -1061,11 +1061,37 @@ function pub(u) {
     noteClipStart: noteActive(u) ? (Number(u.noteClipStart) || 0) : 0,
     noteLoc: noteActive(u) ? (u.noteLoc || '') : '',
     noteSticker: noteActive(u) ? (u.noteSticker || '') : '',
-    noteAudience: noteActive(u) ? (u.noteAudience || 'friends') : 'friends',
+    noteAudience: noteActive(u) ? normNoteAudience(u.noteAudience) : 'everyone',
     noteLikeCount: noteActive(u) ? (Array.isArray(u.noteLikes) ? u.noteLikes.length : 0) : 0,
     ownerPower: isOwnerUser(u),
     followers: (u.followers || []).length, following: (u.following || []).length,
     followerList: u.followers || [], followingList: u.following || [] };
+}
+// v4.3.1: note audience — default 'everyone' (sabko dikhe). Purana
+// 'friends' matlab bhi 'everyone' hai (pehle audience kahin check hi
+// nahi hota tha). 'followers' = sirf followers; 'close' = mutuals.
+function normNoteAudience(a) { return a === 'followers' ? 'followers' : (a === 'close' ? 'close' : 'everyone'); }
+function noteVisibleTo(u, viewerU) {
+  if (!u) return false;
+  if (viewerU && u.username === viewerU) return true;
+  const a = normNoteAudience(u.noteAudience);
+  if (a === 'everyone') return true;
+  if (!viewerU) return false;
+  const fl = u.followers || [];
+  if (a === 'followers') return fl.indexOf(viewerU) >= 0;
+  const gl = u.following || [];
+  return fl.indexOf(viewerU) >= 0 && gl.indexOf(viewerU) >= 0;
+}
+// pubFor: dusre user ko note tabhi bhejo jab uske liye visible ho —
+// warna note ke saare fields khaali (audience asal me kaam kare).
+function pubFor(u, viewerU) {
+  const p = pub(u);
+  if (!p) return p;
+  if (!noteVisibleTo(u, viewerU)) {
+    p.note = ''; p.noteAt = 0; p.noteSong = ''; p.noteSongTitle = ''; p.noteSongArtist = '';
+    p.noteClipStart = 0; p.noteLoc = ''; p.noteSticker = ''; p.noteLikeCount = 0;
+  }
+  return p;
 }
 function byName(name) { return db.users.find(u => u.username === String(name || '').toLowerCase()); }
 // v4.0: user password sha256 + per-user salt (plain kabhi nahi). Purane
@@ -1838,7 +1864,7 @@ async function handleRequest(req, res) {
       const meU = byName(url.searchParams.get('user'));
       let list = db.users.filter(u => !u.blocked);
       if (meU) list = list.filter(u => u.username === meU.username || !blockedEither(meU, u));
-      return send(res, 200, { users: list.map(pub) });
+      return send(res, 200, { users: list.map(u => pubFor(u, meU ? meU.username : '')) });
     }
     if (p === '/api/search' && req.method === 'GET') {
       // v3.9: username/naam search (partial + exact). Block jodi dono taraf
@@ -1854,7 +1880,7 @@ async function handleRequest(req, res) {
         if (ea !== eb) return ea - eb;
         return a.username.localeCompare(b.username);
       });
-      return send(res, 200, { ok: true, users: hits.slice(0, 30).map(pub) });
+      return send(res, 200, { ok: true, users: hits.slice(0, 30).map(u => pubFor(u, meU ? meU.username : '')) });
     }
     if (p === '/api/block' && req.method === 'POST') {
       const me = byName(body.user), other = byName(body.target);
@@ -1948,7 +1974,7 @@ async function handleRequest(req, res) {
       u.noteClipStart = Math.max(0, Math.min(3600, Number(body.clipStart) || 0));
       u.noteLoc = loc;
       u.noteSticker = sticker;
-      u.noteAudience = ['friends', 'followers', 'close'].includes(body.audience) ? body.audience : 'friends';
+      u.noteAudience = ['everyone', 'followers', 'close'].includes(body.audience) ? body.audience : 'everyone';
       u.noteAt = has ? Date.now() : 0;
       u.noteLikes = [];
       await saveDb();
@@ -1959,7 +1985,7 @@ async function handleRequest(req, res) {
       const target = byName(body.target);
       if (!me || !target) return send(res, 404, { error: 'user nahi mila' });
       if (me.username === target.username) return send(res, 400, { error: 'Apne note ko like nahi kar sakte' });
-      if (!noteActive(target)) return send(res, 404, { error: 'Note nahi hai' });
+      if (!noteActive(target) || !noteVisibleTo(target, me.username)) return send(res, 404, { error: 'Note nahi hai' });
       const blocked = (a, b) => Array.isArray(a.blockedUsers) && a.blockedUsers.includes(b.username);
       if (blocked(me, target) || blocked(target, me)) return send(res, 403, { error: 'Block hai' });
       if (!Array.isArray(target.noteLikes)) target.noteLikes = [];
@@ -1975,6 +2001,7 @@ async function handleRequest(req, res) {
       const me = byName(meName);
       const blocked = (a, b) => a && Array.isArray(a.blockedUsers) && a.blockedUsers.includes(b.username);
       if (me && me.username !== target.username && (blocked(me, target) || blocked(target, me))) return send(res, 403, { error: 'Block hai' });
+      if (meName !== target.username && !noteVisibleTo(target, meName)) return send(res, 404, { error: 'Note nahi hai' });
       const likers = noteActive(target) && Array.isArray(target.noteLikes) ? target.noteLikes : [];
       const out = { ok: true, count: likers.length, likedByMe: likers.includes(meName) };
       if (meName === target.username) out.likers = likers.slice();
@@ -2486,9 +2513,9 @@ async function handleRequest(req, res) {
     }
     if (p === '/api/app-version' && req.method === 'GET') {
       // Force update: app is endpoint se latest/min version check karta hai.
-      return send(res, 200, { ok: true, latest: 60, min: 44,
+      return send(res, 200, { ok: true, latest: 61, min: 44,
         apkUrl: 'https://raw.githubusercontent.com/sagargramwasi/gramwasi-server/main/GramWasi.apk',
-        notes: 'Version 4.3 — Quiz Challenge 1v1, Notes me gaane, sare sawal Hindi me, naya sawal-bank (9,097).' });
+        notes: 'Version 4.3.1 — Notes ke gaane ab sunai denge, Sad gaane pehle, Settings me naye logo.' });
     }
     // v4.2: D.El.Ed. PDF Folder — public list (admin panel se dali gayi PDF)
     if (p === '/api/pdfs' && req.method === 'GET') {
