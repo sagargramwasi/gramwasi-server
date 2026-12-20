@@ -24,14 +24,24 @@
    app har player ka state track karke play/pause sirf zaroorat par
    bhejta hai (faltu state-change se YouTube ka beech wala play/pause
    nishan chamakta tha). Quality hd1080 ki koshish: ready par aur
-   pehle PLAYING state par ek baar. */
+   pehle PLAYING state par ek baar.
+   v4.3.1 (sv=7): Notes ke gaane bhi isi wrapper se chalte hain (app ka
+   seedha file:// embed Error 153 deta tha — note music phone par
+   sunai nahi deta tha). Naye params: start (clip shuruaat, second),
+   controls (1 = dikhne wala player, tap-to-play fallback), loop
+   (0 = khatm hone par dobara mat chalao). Bina params ke purana
+   sv=6 behaviour hi rehta hai (controls=0, loop on) — reels par
+   koi asar nahi. */
 var qs=new URLSearchParams(location.search);
 var v=qs.get("v")||"";
 var ap=(qs.get("autoplay")==="1")?"1":"0";
 var mu=(qs.get("mute")==="0")?"0":"1";
+var st=Math.max(0,Math.min(3600,parseInt(qs.get("start")||"0",10)||0));
+var ct=(qs.get("controls")==="1")?"1":"0";
+var lp=(qs.get("loop")==="0")?"0":"1";
 if(/^[A-Za-z0-9_-]{6,20}$/.test(v)){
   var f=document.createElement("iframe");
-  f.src="https://www.youtube.com/embed/"+v+"?enablejsapi=1&autoplay="+ap+"&mute="+mu+"&playsinline=1&rel=0&modestbranding=1&iv_load_policy=3&controls=0&origin=https://sagargramwasi.github.io";
+  f.src="https://www.youtube.com/embed/"+v+"?enablejsapi=1&autoplay="+ap+"&mute="+mu+"&playsinline=1&rel=0&modestbranding=1&iv_load_policy=3&controls="+ct+"&start="+st+"&origin=https://sagargramwasi.github.io";
   f.setAttribute("allow","autoplay; encrypted-media; picture-in-picture");
   f.setAttribute("allowfullscreen","");
   f.setAttribute("title","YouTube Shorts");
@@ -56,7 +66,7 @@ if(/^[A-Za-z0-9_-]{6,20}$/.test(v)){
         var d=(typeof e.data==="string")?JSON.parse(e.data):e.data;
         var ended=(d&&d.event==="onStateChange"&&d.data===0)||
                   (d&&d.event==="infoDelivery"&&d.info&&d.info.playerState===0);
-        if(ended){ ytCmd("seekTo",[0,true]); ytCmd("playVideo"); }
+        if(ended&&lp==="1"){ ytCmd("seekTo",[0,true]); ytCmd("playVideo"); }
         var playing=(d&&d.event==="onStateChange"&&d.data===1)||
                     (d&&d.event==="infoDelivery"&&d.info&&d.info.playerState===1);
         if(playing&&!window._gwQ){window._gwQ=1;ytCmd("setPlaybackQuality",["hd1080"]);}
