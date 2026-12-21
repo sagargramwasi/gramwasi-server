@@ -2765,9 +2765,9 @@ async function handleRequest(req, res) {
     }
     if (p === '/api/app-version' && req.method === 'GET') {
       // Force update: app is endpoint se latest/min version check karta hai.
-      return send(res, 200, { ok: true, latest: 62, min: 62,
+      return send(res, 200, { ok: true, latest: 63, min: 62,
         apkUrl: 'https://raw.githubusercontent.com/sagargramwasi/gramwasi-server/main/GramWasi.apk',
-        notes: 'Version 4.3.2 — Suraksha update: app aur majboot ho gaya hai. Update ke baad ek baar dobara login karna hoga.' });
+        notes: 'Version 4.3.3 — Naya design: profile par 3-line menu, chat saaf, block/mute asaan. Suraksha bhi majboot hai.' });
     }
     // v4.2: D.El.Ed. PDF Folder — public list (admin panel se dali gayi PDF)
     if (p === '/api/pdfs' && req.method === 'GET') {
