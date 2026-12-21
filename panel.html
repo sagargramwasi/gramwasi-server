@@ -394,7 +394,7 @@ tr:last-child td{border-bottom:none}
         </div>
         <div class="setting-row">
           <div><div class="s-title">Admin Key</div><div class="s-desc">Server admin API ke liye x-admin-key header</div></div>
-          <input type="text" id="setAdminKey" value="gramwasi-admin-123">
+          <input type="text" id="setAdminKey" value="" placeholder="Server env wala admin key (khali = koi key nahi)">
         </div>
         <div class="setting-row">
           <div><div class="s-title">🔑 Password badlo</div><div class="s-desc">Admin login ka password badlo (purana password lagega)</div></div>
@@ -521,7 +521,7 @@ var settings=loadJSON(SETTINGS_KEY,{appName:"GramWasi",maintenance:false,signups
 /* ============ Live server mode ============ */
 var liveMode=false,liveUsers=null,livePosts=null,liveStats=null;
 function adminServer(){return "https://fmkcmxaocciqnzegbzxk.supabase.co/functions/v1/api";}
-function adminKey(){try{return localStorage.getItem("gramwasi_admin_v3_key")||"gramwasi-admin-123";}catch(e){return "gramwasi-admin-123";}}
+function adminKey(){try{return localStorage.getItem("gramwasi_admin_v3_key")||"";}catch(e){return "";}}
 function adminToken(){try{return localStorage.getItem("gw_admin_token")||"";}catch(e){return "";}}
 function adminHeaders(extra){var h={};if(extra)for(var k in extra)h[k]=extra[k];var t=adminToken();if(t)h["x-admin-token"]=t;h["x-admin-key"]=adminKey();return h;}
 function curUsers(){return (liveMode&&liveUsers)?liveUsers:data.users;}
@@ -708,7 +708,7 @@ function renderUsers(){
  var tb=$("usersTable");tb.innerHTML="";
  curUsers().forEach(function(u){
    var tr=document.createElement("tr");
-   tr.innerHTML='<td><div class="user-cell"><img src="'+u.avatar+'" alt="">'+esc(u.username)+(u.verified?BADGE_ADMIN:"")+'</div><div style="color:#737373;font-size:12px;margin-top:2px">'+esc(u.name)+'</div></td>'+
+   tr.innerHTML='<td><div class="user-cell"><img src="'+esc(u.avatar)+'" alt="">'+esc(u.username)+(u.verified?BADGE_ADMIN:"")+'</div><div style="color:#737373;font-size:12px;margin-top:2px">'+esc(u.name)+'</div></td>'+
    '<td>'+(u.phone?esc(u.phone):'<span style="color:#737373">—</span>')+'</td>'+
    '<td>'+(u.email?esc(u.email):'<span style="color:#737373">—</span>')+'</td>'+
    '<td>'+fmt(u.followers)+'</td><td>'+postCountFor(u.username)+'</td>'+
@@ -743,7 +743,7 @@ function renderPosts(){
  var grid=$("postsGrid");grid.innerHTML="";
  curPosts().forEach(function(p){
    var d=document.createElement("div");d.className="post-card";
-   d.innerHTML='<img src="'+p.img+'" alt="">'+
+   d.innerHTML='<img src="'+esc(p.img)+'" alt="">'+
    '<div class="pc-body"><div class="pc-user">@'+esc(p.user)+(p.featured?' <span class="status featured">★ Featured</span>':"")+'</div>'+
    '<div class="pc-cap">'+esc(p.caption)+'</div>'+
    '<div class="pc-meta">❤️ '+fmt(p.likes)+' likes · 💬 '+p.comments+' comments</div>'+
@@ -775,7 +775,7 @@ function renderReports(){
      title="User @"+r.target;
    }
    var d=document.createElement("div");d.className="report";
-   d.innerHTML='<img src="'+thumb+'" alt=""><div><div class="r-title">'+esc(title)+'<span class="tag">'+esc(r.reason)+'</span></div>'+
+   d.innerHTML='<img src="'+esc(thumb)+'" alt=""><div><div class="r-title">'+esc(title)+'<span class="tag">'+esc(r.reason)+'</span></div>'+
    '<div class="r-text">'+esc(r.detail)+'</div><div class="r-meta">Reported by @'+esc(r.reporter)+' · '+esc(r.time)+'</div></div>'+
    '<div class="actions"><button type="button" class="btn small green" data-act="approve">Approve</button>'+
    '<button type="button" class="btn small red" data-act="remove">Remove content</button></div>';
@@ -1297,7 +1297,7 @@ $("saveSettings").addEventListener("click",function(){
  settings.maintenance=$("setMaintenance").checked;
  settings.signups=$("setSignups").checked;
  saveJSON(SETTINGS_KEY,settings);
- var ak=$("setAdminKey").value.trim()||"gramwasi-admin-123";
+ var ak=$("setAdminKey").value.trim();
  try{
    localStorage.setItem("gramwasi_admin_v3_key",ak);
  }catch(e){}
