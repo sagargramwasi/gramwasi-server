@@ -1,0 +1,10 @@
+name: verify-md5
+on: workflow_dispatch
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          curl -sL https://raw.githubusercontent.com/sagargramwasi/gramwasi-server/main/GramWasi.apk -o GramWasi.apk
+          md5sum GramWasi.apk
+          wc -c GramWasi.apk
